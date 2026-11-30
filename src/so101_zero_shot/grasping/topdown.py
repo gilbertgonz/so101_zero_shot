@@ -236,6 +236,11 @@ def grasp_cross_section(points_base: np.ndarray, center_xy: np.ndarray, axis: np
     return c + across * (lo + hi) / 2, float(hi - lo)
 
 
-def grasp_height(top_z_m: float, min_tip_z_m: float = 0.010, depth_into_object_m: float = 0.025) -> float:
-    """Fingertip height for a top-down grasp: a little below the object's top, never below `min_tip_z_m`."""
-    return float(max(min_tip_z_m, min(top_z_m - depth_into_object_m, top_z_m / 2.0)))
+def grasp_height(top_z_m: float, min_tip_z_m: float = 0.006, depth_into_object_m: float = 0.025,
+                 below_middle_m: float = 0.004) -> float:
+    """Fingertip height for a top-down grasp: a little below the object's top, and for low objects
+    `below_middle_m` under their middle, never below `min_tip_z_m`.
+
+    The jaws must cover a round object's widest part with their flat faces: closed level with its middle
+    (a marker lying down), the pads' bottom edges pinch it and squeeze it out like a wedge within seconds."""
+    return float(max(min_tip_z_m, min(top_z_m - depth_into_object_m, top_z_m / 2.0 - below_middle_m)))

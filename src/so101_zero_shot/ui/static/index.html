@@ -17,15 +17,19 @@
   .chip.ok { color: var(--ok); border-color: #2c5a45; } .chip.bad { color: var(--bad); border-color: #6a2f2f; }
   .chip.warn { color: var(--warn); border-color: #6b5420; }
   .spacer { flex: 1; }
-  main { display: grid; grid-template-columns: minmax(0, 1fr) 440px; gap: 14px; padding: 14px; height: calc(100vh - 52px); }
+  main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; padding: 14px; height: calc(100vh - 52px); }
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
   .card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0; padding: 10px 12px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 8px; }
   .left { display: flex; flex-direction: column; gap: 14px; min-height: 0; }
   .feed { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
   .feed .imgwrap { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: #000; position: relative; }
   .feed img { max-width: 100%; max-height: 100%; object-fit: contain; }
-  .mapwrap { position: absolute; inset: 0; display: none; background: #0b0d11; }
-  .mapwrap.show { display: block; }
+  .split { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .pane { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+  .pane + .pane { border-left: 1px solid var(--line); }
+  .pane > h2 { min-height: 44px; }  /* same height with or without the tab buttons */
+  .mapbox { flex: 1; min-height: 0; position: relative; }
+  .mapwrap { position: absolute; inset: 0; background: #0b0d11; }
   .mapwrap canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
   .mapwrap canvas.gl { cursor: grab; } .mapwrap canvas.gl:active { cursor: grabbing; }
   .mapwrap canvas.labels { pointer-events: none; }
@@ -48,11 +52,11 @@
   .run { background: var(--accent); color: white; } .stop { background: var(--warn); color: #1b1300; }
   .estop { background: var(--bad); color: white; letter-spacing: .04em; }
   label.keep { color: var(--muted); font-size: 13px; display: flex; gap: 6px; align-items: center; }
-  .right { display: flex; flex-direction: column; gap: 14px; min-height: 0; }
-  .robot img { width: 100%; display: block; background: #0b0d10; aspect-ratio: 4/3; }
+  .robotbox { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: #0b0d10; }
+  .robotbox img { max-width: 100%; max-height: 100%; object-fit: contain; display: block; }
   .joints { display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px; padding: 8px 10px; font-size: 11px; color: var(--muted); text-align: center; }
   .joints b { display: block; color: var(--text); font-size: 13px; font-weight: 600; }
-  .steps { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .steps { min-height: 0; display: flex; flex-direction: column; }
   .steplist { overflow: auto; flex: 1; padding: 6px 0; }
   .step { padding: 7px 12px; border-left: 3px solid transparent; cursor: pointer; }
   .step:hover { background: var(--panel2); }
@@ -84,7 +88,8 @@
   .dialog .imgs img { max-height: 62vh; max-width: 44vw; border-radius: 6px; border: 1px solid var(--line); }
   .dialog .actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 14px; }
   .approve { background: var(--ok); color: #04130b; } .cancel { background: var(--panel2); color: var(--text); border: 1px solid var(--line) !important; }
-  .reasoning { flex: 0 0 32%; min-height: 170px; display: flex; flex-direction: column; }
+  .bottom { flex: 0 0 32%; min-height: 170px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
+  .reasoning { min-height: 0; display: flex; flex-direction: column; }
   .reasoning h2 .name { text-transform: none; letter-spacing: 0; color: var(--text); font-weight: 400; margin-left: auto; }
   .rlog { overflow: auto; flex: 1; padding: 6px 12px 10px; font-size: 13px; }
   .rlog .empty { color: var(--muted); padding: 6px 0; }
@@ -128,13 +133,23 @@
 <main>
   <section class="left">
     <div class="card feed">
+      <div class="split">
+      <div class="pane">
       <h2>Wrist camera
         <span class="seg" id="camview">
-          <button data-v="rect" class="on">Straightened</button><button data-v="raw">Raw fisheye</button><button data-v="map" title="The robot's 3D map of the table, built from the depth of every photo it takes">3D map</button>
+          <button data-v="rect" class="on">Straightened</button><button data-v="raw">Raw fisheye</button>
         </span>
       </h2>
       <div class="imgwrap">
         <img id="cam" src="/stream/camera.mjpg?view=rect" alt="camera">
+        <div class="overlay"><span class="live">LIVE</span><span id="overlay-step">idle</span></div>
+        <div class="banner" id="banner"></div>
+        <div class="clickmark" id="clickmark"></div>
+      </div>
+      </div>
+      <div class="pane">
+      <h2 title="The robot's 3D map of the table, built from the depth of every photo it takes">3D map</h2>
+      <div class="mapbox">
         <div class="mapwrap" id="mapwrap">
           <canvas class="gl" id="mapgl"></canvas>
           <canvas class="labels" id="maplabels"></canvas>
@@ -145,9 +160,17 @@
           </div>
           <div class="mapinfo" id="mapinfo"></div>
         </div>
-        <div class="overlay"><span class="live">LIVE</span><span id="overlay-step">idle</span></div>
-        <div class="banner" id="banner"></div>
-        <div class="clickmark" id="clickmark"></div>
+      </div>
+      </div>
+      <div class="pane">
+      <h2>Arm (live)
+        <span class="seg" id="robotview">
+          <button data-v="3/4" class="on">3/4</button><button data-v="side">Side</button><button data-v="top">Top</button><button data-v="front">Front</button>
+        </span>
+      </h2>
+      <div class="robotbox"><img id="robot" src="/stream/robot.mjpg" alt="robot"></div>
+      <div class="joints" id="joints"></div>
+      </div>
       </div>
       <div class="controls">
         <input id="prompt" type="text" placeholder='Ask the robot to do something ("knock over the blue cylinder", "put the red cube next to the yellow ball")' autocomplete="off">
@@ -169,26 +192,16 @@
         <button class="btn" id="simshuffle" title="Objects moved up to 3 cm and turned at random, arm to rest">Shuffle objects</button>
       </div>
     </div>
-    <div class="card reasoning">
-      <h2>Model reasoning <span class="name" id="reasoner"></span></h2>
-      <div class="rlog" id="rlog"></div>
-    </div>
-  </section>
-
-  <section class="right">
-    <div class="card robot">
-      <h2>Arm (live)
-        <span class="seg" id="robotview">
-          <button data-v="3/4" class="on">3/4</button><button data-v="side">Side</button><button data-v="top">Top</button><button data-v="front">Front</button>
-        </span>
-      </h2>
-      <img id="robot" src="/stream/robot.mjpg" alt="robot">
-      <div class="joints" id="joints"></div>
-    </div>
-    <div class="card steps">
-      <h2>Steps <span id="query" style="text-transform:none;letter-spacing:0;color:var(--text)"></span></h2>
-      <div class="steplist" id="steps"></div>
-      <div class="log" id="log"></div>
+    <div class="bottom">
+      <div class="card reasoning">
+        <h2>Model reasoning <span class="name" id="reasoner"></span></h2>
+        <div class="rlog" id="rlog"></div>
+      </div>
+      <div class="card steps">
+        <h2>Steps <span id="query" style="text-transform:none;letter-spacing:0;color:var(--text)"></span></h2>
+        <div class="steplist" id="steps"></div>
+        <div class="log" id="log"></div>
+      </div>
     </div>
   </section>
 </main>
@@ -257,7 +270,6 @@ function render(s) {
     : (s.mode === "click" && (s.busy || s.result) ? "(grasp by clicking)" : "");
   const wrap = document.querySelector(".imgwrap");
   wrap.classList.toggle("picking", !!s.pick);
-  if (s.pick && $("mapwrap").classList.contains("show")) setCamView(camView);  // the click goes on the camera
   $("banner").textContent = s.pick ? s.pick.prompt : "";
   if (!s.busy) $("clickmark").style.display = "none";
 
@@ -565,16 +577,15 @@ const map3d = (() => {
   new ResizeObserver(redraw).observe(wrap);
 
   return {
-    show() { if (active) return; active = true; wrap.classList.add("show"); clearTimeout(timer); poll(); redraw(); },
-    hide() { active = false; wrap.classList.remove("show"); clearTimeout(timer); },
+    show() { if (active) return; active = true; clearTimeout(timer); poll(); redraw(); },
+    hide() { active = false; clearTimeout(timer); },
   };
 })();
 function setCamView(v) {
   for (const x of $("camview").children) x.classList.toggle("on", x.dataset.v === v);
-  document.querySelector(".feed .overlay").style.display = v === "map" ? "none" : "";
-  if (v === "map") { map3d.show(); return; }
-  map3d.hide(); camView = v; $("cam").src = `/stream/camera.mjpg?view=${v}`;
+  camView = v; $("cam").src = `/stream/camera.mjpg?view=${v}`;
 }
+map3d.show();  // its own pane, always on
 // Server-sent state; reconnects automatically if the server restarts.
 function connect() {
   const es = new EventSource("/api/events");
@@ -582,7 +593,6 @@ function connect() {
   es.onerror = () => { es.close(); setTimeout(connect, 1000); };
 }
 connect();
-if (location.hash === "#map") setCamView("map");  // open straight on the 3D map
 </script>
 </body>
 </html>
