@@ -24,12 +24,14 @@ from ..grasping.topdown import (
     GraspPlan,
     GraspPlanningError,
     TopDownPlanner,
+    grasp_cross_section,
     grasp_height,
     object_axis_xy,
 )
 from ..kinematics import SO101Kinematics
 from ..perception.geometry import FisheyeCamera, Rectifier
 from ..perception.locate import (
+    GRIPPER_GROW_PX,
     Locator,
     ObjectEstimate,
     OtherViews,
@@ -49,12 +51,21 @@ logger = logging.getLogger(__name__)
 
 RELOCATE_MAX_JUMP_M = 0.04  # closer look: a VLM answer further than this from the first estimate is another object
 OPEN_PCT = 100.0  # = the user's max safe opening (gripper calibration range_min)
+WIDTH_MARGIN_M = 0.005  # measured widths run up to this much over the true width
 DESCEND_SPEED = 15.0
 DOWN = np.array([0.0, 0.0, -1.0])
 APPROACHES = ("down", "forward", "auto")
 # look(): base turn for a photo taken where the camera already was (~3 cm of camera travel at the scan pose)
 NUDGE_PAN_DEG = 10.0
+VIEW_MARGIN_PX = 30  # a close look keeps the object this far inside the image edge
+MIN_LOOK_VIEWS = 4  # fewer other views than this and depth gets noisy (cm on small objects): nudge for more
 TRANSIT_Z_M = 0.13  # fingertips this high when travelling between spots (a held object hangs ~3-8 cm below)
+# ... or higher, to clear what the scene map saw standing along the way (within this of the path, the start and
+# end spots left out: the arm rises from and descends onto those) by this much under the held object's bottom.
+TRANSIT_CORRIDOR_M = 0.04
+TRANSIT_ENDS_M = 0.04
+TRANSIT_CLEAR_M = 0.02
+TRANSIT_MAX_Z_M = 0.24
 # move_path(): straight lines in steps this long; the fingertips stay this high; a step that needs a bigger
 # joint change than this is a wrist flip (the 5-joint arm switching between reaching down and forward).
 PATH_STEP_M = 0.015
@@ -63,6 +74,10 @@ PATH_MAX_JUMP_DEG = 25.0
 # place_at: (above the drop point before, after) in m. The pick's own hover heights first; then lower ones,
 # which a high drop (on top of something) needs: fingers pointing straight down only reach ~9 cm up.
 PLACE_HOVERS_M = ((0.05, 0.07), (0.03, 0.03))
+PLACE_AXIS_TOL_DEG = 25.0  # a held object may be let go slightly tilted; straight down cannot reach 10 cm up
+# Hand tilt allowed above the drop point: the usual first; above a high drop (on a ~10 cm can) the wrist limit
+# allows only a more tilted hand, which straightens on the way down.
+PLACE_HOVER_TOL_DEG = (20.0, 35.0)
 PLACE_SCAN_X_M = np.arange(0.10, 0.33, 0.02)  # where a failed place_at looks for x values that do work
 PLACE_CLEAR_M = 0.04  # after letting go, fingertips rise straight up to this far above the placed object's top
 
@@ -143,6 +158,7 @@ class Skills:
     look_settings: LookSettings = field(default_factory=LookSettings)
     # Frames from the last move_collecting() (for a photo at the pose it ended in); cleared by any other move.
     _move_frames: list[Frame] = field(default_factory=list, repr=False)
+    _gripper_view: np.ndarray | None = field(default=None, repr=False)  # where the gripper shows in photos
     last_photo: tuple[np.ndarray, np.ndarray] | None = field(default=None, repr=False)  # (fisheye BGR, joints)
     # 3D map of the workspace for this run: every photo's depth is fused into it (perception/scene_map.py).
     scene_map: SceneMap | None = field(default=None, repr=False)
@@ -201,6 +217,7 @@ class Skills:
         ls = self.look_settings
         with MotionFrames(self.arm, self.camera, self._camera_center, min_step_m=ls.min_step_m,
                           camera_latency_s=ls.camera_latency_s) as mf:
+            self._cross_high(q)  # high over what stands in the way (a held object hangs below the fingers)
             self._drive(q)
         self._move_frames = mf.frames()
 
@@ -233,9 +250,9 @@ class Skills:
         """A photo plus the other views its depth is measured with, at no extra motion: the frames the
         camera passed on its way to `q_cmd` (or on the last move_collecting / go_scan if q_cmd is None),
         spread along the path, and `prior`, an earlier photo (default: the last photo before this move).
-        Views closer than MIN_BASELINE_M to this photo's camera are left out (no parallax). If that leaves
-        none (the camera has not moved since the last photo), the base turns NUDGE_PAN_DEG and back to get
-        some. Returns (fisheye BGR, joints, views) and saves <tag>_v<i>.jpg for each view."""
+        Views closer than MIN_BASELINE_M to this photo's camera are left out (no parallax). If fewer than
+        MIN_LOOK_VIEWS are left, still photos with the base turned NUDGE_PAN_DEG each way are added.
+        Returns (fisheye BGR, joints, views) and saves <tag>_v<i>.jpg for each view."""
         if q_cmd is not None:
             if prior is None:
                 prior = self.last_photo
@@ -248,11 +265,10 @@ class Skills:
         here = self._camera_center(q)
         prior_ok = prior is not None and np.linalg.norm(self._camera_center(prior[1]) - here) >= MIN_BASELINE_M
         picked = spread_frames(frames, self._camera_center, self.look_settings.frames, exclude_near=here)
-        if not picked and not prior_ok:
-            frames = self._parallax_nudge(q)
-            picked = spread_frames(frames, self._camera_center, self.look_settings.frames, exclude_near=here)
-            self.log[f"{tag}_nudged"] = True
         views = [(f.bgr, f.joints_deg) for f in picked]
+        if len(picked) + prior_ok < MIN_LOOK_VIEWS:
+            views += self._still_views(q)
+            self.log[f"{tag}_nudged"] = True
         if prior_ok:
             views.insert(0, prior)
         for i, (v_img, _) in enumerate(views):
@@ -262,22 +278,24 @@ class Skills:
             logger.warning("%s: no other views to measure depth with", tag)
         return img, q, views
 
-    def _parallax_nudge(self, q: np.ndarray) -> list:
-        """Turn the base NUDGE_PAN_DEG (away from its nearer limit) and back, collecting frames both ways:
-        the views for a photo taken where the camera already was. Returns the frames."""
-        logger.info("no other views from here: turning the base %.0f deg and back", NUDGE_PAN_DEG)
+    def _still_views(self, q: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
+        """Photos with the base turned NUDGE_PAN_DEG each way (where the joint limits allow), taken at rest so
+        their poses are exact (no motion blur or frame-timing error), then back to q: views for a photo whose
+        move gave too few."""
+        logger.info("few views for depth: still photos with the base turned +-%.0f deg", NUDGE_PAN_DEG)
         lo, hi = (getattr(self.arm, "joint_limits", {}) or {}).get("shoulder_pan", (-np.inf, np.inf))
-        sign = 1.0 if q[0] + NUDGE_PAN_DEG <= hi else -1.0
-        if not lo <= q[0] + sign * NUDGE_PAN_DEG <= hi:
-            return []
-        out = np.array(q, dtype=float)
-        out[0] += sign * NUDGE_PAN_DEG
-        self.move_collecting(out)
-        frames = self._move_frames
-        self.move_collecting(np.asarray(q, dtype=float))
-        frames = frames + self._move_frames
-        self._move_frames = frames
-        return frames
+        out = []
+        for sign in (1.0, -1.0):
+            pan = q[0] + sign * NUDGE_PAN_DEG
+            if not lo <= pan <= hi:
+                continue
+            qn = np.array(q, dtype=float)
+            qn[0] = pan
+            self._drive(qn)
+            time.sleep(0.3)
+            out.append((self.camera.read_fresh(0.3), np.asarray(self.arm.read_joints(), dtype=float)))
+        self._drive(np.asarray(q, dtype=float))
+        return out
 
     def save_photo(self, img: np.ndarray, tag: str) -> Path:
         path = self.out / f"{tag}.jpg"
@@ -343,11 +361,47 @@ class Skills:
 
     # ------------------------------------------------------------------ planning
     def plan_relook(self, est: ObjectEstimate, from_q: np.ndarray) -> np.ndarray:
-        """Joints that put the camera 12-22 cm from the object, looking at it."""
-        try:
-            return self.planner.plan_relook(est.center_base * [1, 1, 0], from_q)
-        except GraspPlanningError as e:
-            raise SkillFailed(str(e)) from e
+        """Joints that put the camera 12-22 cm from the object, looking at it, with the fingertips kept out of
+        the object: aimed at its top, or if that is out of reach, at its base from beside it."""
+        c = np.asarray(est.center_base[:2], float)
+        xy = est.points_base[:, :2] if len(est.points_base) else c[None]
+        r = float(np.percentile(np.linalg.norm(xy - c, axis=1), 95))
+        keep_out = (c, r, max(float(est.top_z_m), 0.0))
+        clear = self._view_clear(est)
+        for view_ok in ((clear, None) if clear is not None else (None,)):  # whole in view if possible
+            for aim_z in (keep_out[2], 0.0):
+                try:
+                    return self.planner.plan_relook(np.append(c, aim_z), from_q, keep_out=keep_out, view_ok=view_ok)
+                except GraspPlanningError as e:
+                    err = e
+        raise SkillFailed(str(err)) from err
+
+    def _view_clear(self, est: ObjectEstimate):
+        """view_ok(joints) for plan_relook: the object (its measured points, down to the table) lands inside
+        the image and clear of the robot's own gripper, which hides whatever is behind its fingers."""
+        loc = self.locator
+        if loc is None or getattr(loc, "gripper_mask", None) is None or not len(est.points_base):
+            return None
+        if self._gripper_view is None:
+            g = loc.gripper_mask.mask(0.0) | loc.gripper_mask.mask(100.0)  # either opening
+            k = 4 * GRIPPER_GROW_PX + 1
+            self._gripper_view = cv2.dilate(g.astype(np.uint8), np.ones((k, k), np.uint8)) > 0
+        g, K = self._gripper_view, loc.rect.K
+        h, w = g.shape
+        pts = est.points_base[:: max(1, len(est.points_base) // 150)]
+        pts = np.vstack([pts, np.c_[pts[:, :2], np.zeros(len(pts))]])  # its sides reach down to the table
+        margin = VIEW_MARGIN_PX
+
+        def ok(q: np.ndarray) -> bool:
+            T = self.cam_model.pose_in_base(self.kin, q)
+            pc = (pts - T[:3, 3]) @ T[:3, :3]
+            if (pc[:, 2] < 0.02).any():
+                return False
+            u, v = (pc @ K.T)[:, :2].T / pc[:, 2]
+            if u.min() < margin or v.min() < margin or u.max() > w - 1 - margin or v.max() > h - 1 - margin:
+                return False
+            return not g[np.round(v).astype(int), np.round(u).astype(int)].any()
+        return ok
 
     def look_closer(self, est: ObjectEstimate, name: str, from_q: np.ndarray, tag: str = "relook",
                     prior: tuple[np.ndarray, np.ndarray] | None = None):
@@ -363,14 +417,21 @@ class Skills:
         {"detail": for display, "raw": for the log}."""
         top = est.points_base[est.points_base[:, 2] > est.top_z_m - 0.01]
         axis = object_axis_xy(top) if len(top) else None
-        target = np.array([est.center_base[0], est.center_base[1], grasp_height(est.top_z_m)])
+        on_table = est.points_base[est.points_base[:, 2] > 0.005]
+        xy, width = grasp_cross_section(on_table if len(on_table) >= 10 else est.points_base,
+                                        est.center_base, axis)
+        if width is not None and width > self.cfg.gripper_open_gap_m + WIDTH_MARGIN_M:
+            raise SkillFailed(f"cannot grasp: it is about {width * 100:.0f} cm wide where the jaws would close, "
+                              f"and the gripper opens only {self.cfg.gripper_open_gap_m * 100:.1f} cm")
+        target = np.array([xy[0], xy[1], grasp_height(est.top_z_m)])
         try:
             self.cfg.check_in_workspace(target)
             plan = self.planner.plan_grasp(target, axis, from_q)
         except (ValueError, GraspPlanningError) as e:
             raise SkillFailed(f"cannot grasp: {e}") from e
-        cv2.imwrite(str(self.out / f"{tag}_grasp_overlay.jpg"),
-                    overlay_grasp(dbg["rect_bgr"].copy(), est, self.rect, target, plan.closing_xy, axis))
+        if dbg.get("rect_bgr") is not None:
+            cv2.imwrite(str(self.out / f"{tag}_grasp_overlay.jpg"),
+                        overlay_grasp(dbg["rect_bgr"].copy(), est, self.rect, target, plan.closing_xy, axis))
         detail = {
             "fingertips_cm": [round(float(v) * 100, 1) for v in target],
             "jaw_alignment": "object not elongated, any wrist angle" if axis is None
@@ -456,23 +517,36 @@ class Skills:
             reasons.append(f"any angle: {res.position_error_m * 100:.1f} cm short")
         raise SkillFailed(f"cannot reach {np.round(point_m * 100, 1)} cm ({'; '.join(reasons)})")
 
-    def _transit_q(self, xy: np.ndarray, seed: np.ndarray) -> np.ndarray | None:
-        res = self.kin.ik(np.array([xy[0], xy[1], TRANSIT_Z_M]), seed, approach_axis=DOWN, axis_tol_deg=40.0)
+    def _transit_q(self, xy: np.ndarray, seed: np.ndarray, z: float = TRANSIT_Z_M) -> np.ndarray | None:
+        res = self.kin.ik(np.array([xy[0], xy[1], z]), seed, approach_axis=DOWN, axis_tol_deg=40.0)
         return res.joints_deg if res.success else None
 
+    def _transit_z(self, a_xy: np.ndarray, b_xy: np.ndarray) -> float:
+        """Fingertip height for crossing from a_xy to b_xy: TRANSIT_Z_M, or high enough that the gripper and
+        what it holds pass over everything the scene map saw along the way (the crossing turns about the base,
+        so the path is sampled as an arc)."""
+        m = self.scene_map
+        if m is None or m.views == 0:
+            return TRANSIT_Z_M
+        hm = m.height_map()
+        ends = [(np.asarray(a_xy, float), TRANSIT_ENDS_M), (np.asarray(b_xy, float), TRANSIT_ENDS_M)]
+        ra, rb = float(np.linalg.norm(a_xy)), float(np.linalg.norm(b_xy))
+        ta, tb = float(np.arctan2(a_xy[1], a_xy[0])), float(np.arctan2(b_xy[1], b_xy[0]))
+        n = max(2, int(np.ceil(max(abs(tb - ta) * max(ra, rb), abs(rb - ra)) / 0.01)) + 1)
+        top = -np.inf
+        for t in np.linspace(0.0, 1.0, n):
+            r, th = ra + t * (rb - ra), ta + t * (tb - ta)
+            ix, iy = m._cells(np.array([r * np.cos(th), r * np.sin(th)]), 0.0, TRANSIT_CORRIDOR_M, ends)
+            if ix.size and np.isfinite(hm[ix, iy]).any():
+                top = max(top, float(np.nanmax(hm[ix, iy])))
+        hang = self.held.hang_m if self.held is not None else 0.0
+        need = top + hang + TRANSIT_CLEAR_M if np.isfinite(top) else TRANSIT_Z_M
+        return float(np.clip(need, TRANSIT_Z_M, TRANSIT_MAX_Z_M))
+
     def travel_to(self, q_goal: np.ndarray, gripper: float | None = None, speed: float | None = None) -> None:
-        """Go to `q_goal` without sweeping across the table at object height: straight up to TRANSIT_Z_M,
-        across at that height, then down to the goal. Moves that stay high anyway go direct."""
-        here = self.arm.read_joints()
-        tip_here, tip_goal = self.kin.fk(here)[:3, 3], self.kin.fk(q_goal)[:3, 3]
-        far = np.linalg.norm(tip_here[:2] - tip_goal[:2]) > 0.03
-        low = min(tip_here[2], tip_goal[2]) < TRANSIT_Z_M - 0.01
-        if far and low:
-            up = self._transit_q(tip_here[:2], here) if tip_here[2] < TRANSIT_Z_M - 0.01 else None
-            over = self._transit_q(tip_goal[:2], up if up is not None else here)
-            for q in (up, over):
-                if q is not None and path_is_safe(self.kin, self.planner.cc, self.arm.read_joints(), q, 0.0):
-                    self._drive(q)
+        """Go to `q_goal` without sweeping across the table at object height: straight up to the crossing
+        height, across at that height, then down to the goal. Moves that stay high anyway go direct."""
+        self._cross_high(q_goal)
         if not path_is_safe(self.kin, self.planner.cc, self.arm.read_joints(), q_goal, 0.0):
             # Straight joint-space path dips: go up through the scan pose first.
             if not path_is_safe(self.kin, self.planner.cc, self.scan, q_goal, 0.0):
@@ -480,12 +554,47 @@ class Skills:
             self._drive(self.scan)
         self._drive(q_goal, gripper=gripper, speed=speed)
 
+    def _cross_high(self, q_goal: np.ndarray) -> None:
+        """If the way to `q_goal` goes far and low: up to the crossing height (_transit_z) here and across to
+        above the goal at that height (the caller then drives to q_goal)."""
+        here = self.arm.read_joints()
+        tip_here, tip_goal = self.kin.fk(here)[:3, 3], self.kin.fk(q_goal)[:3, 3]
+        if np.linalg.norm(tip_here[:2] - tip_goal[:2]) <= 0.03:
+            return
+        z = self._transit_z(tip_here[:2], tip_goal[:2])
+        if min(tip_here[2], tip_goal[2]) >= z - 0.01:
+            return
+        up = over = None
+        for zz in np.arange(z, TRANSIT_Z_M - 1e-6, -0.01) if z > TRANSIT_Z_M else [z]:
+            # As high as needed, or else as high as the arm reaches there.
+            up = self._transit_q(tip_here[:2], here, zz) if tip_here[2] < zz - 0.01 else None
+            over = self._transit_q(tip_goal[:2], up if up is not None else here, zz)
+            if over is not None and (up is not None or tip_here[2] >= zz - 0.01):
+                if zz < z - 0.005:
+                    logger.warning("crossing at %.0f cm, below the %.0f cm that clears what stands on the way",
+                                   zz * 100, z * 100)
+                break
+        for q in (up, over):
+            if q is not None and path_is_safe(self.kin, self.planner.cc, self.arm.read_joints(), q, 0.0):
+                self._drive(q)
+
     def move_to(self, point_m: np.ndarray, approach: str = "auto", speed: float | None = None,
                 gripper: float | None = None, axis_tol_deg: float = 15.0) -> str:
         """Fingertips to `point_m`, travelling high (travel_to). Returns the approach used."""
         q, used = self.solve(point_m, approach, axis_tol_deg=axis_tol_deg)
         self.travel_to(q, gripper=gripper, speed=speed)
         return used
+
+    def can_place(self, xy_m: np.ndarray, on_z_m: float = 0.0) -> bool:
+        """Could place_at set the held object down there (in reach, held straight above)? Does not move."""
+        if self.held is None:
+            return False
+        target = np.array([xy_m[0], xy_m[1], on_z_m + self.held.hang_m + 0.005])
+        try:
+            self.cfg.check_in_workspace(target)
+        except ValueError:
+            return False
+        return self._place_plan(target, self.arm.read_joints()) is not None
 
     def place_at(self, xy_m: np.ndarray, on_z_m: float = 0.0) -> np.ndarray:
         """Set the held object down with its centre at `xy_m`, its bottom at height `on_z_m` (0 = the table;
@@ -535,13 +644,18 @@ class Skills:
 
     def _place_plan(self, target_m: np.ndarray, q: np.ndarray) -> GraspPlan | None:
         """A top-down plan to bring the held object's fingertip point to target_m, trying PLACE_HOVERS_M in
-        order; None if none works."""
-        for pre, lift in PLACE_HOVERS_M:
-            try:
-                return self.planner.plan_grasp(target_m, None, q, pregrasp_height_m=pre, lift_height_m=lift)
-            except GraspPlanningError as e:
-                logger.debug("place plan at %s (hover %.0f/%.0f cm): %s", np.round(target_m * 100, 1),
-                             pre * 100, lift * 100, e)
+        order; None if none works. Solved from `q` and else from the scan pose: travel_to reaches the hover
+        pose by its own safe path, so where the arm is now should not decide whether a spot is reachable."""
+        for hover_tol in PLACE_HOVER_TOL_DEG:
+            for seed in (q, self.scan):
+                for pre, lift in PLACE_HOVERS_M:
+                    try:
+                        return self.planner.plan_grasp(target_m, None, seed, pregrasp_height_m=pre,
+                                                       lift_height_m=lift, grasp_axis_tol_deg=PLACE_AXIS_TOL_DEG,
+                                                       hover_axis_tol_deg=hover_tol)
+                    except GraspPlanningError as e:
+                        logger.debug("place plan at %s (hover %.0f/%.0f cm, %.0f deg): %s",
+                                     np.round(target_m * 100, 1), pre * 100, lift * 100, hover_tol, e)
         return None
 
     def _solve_near(self, point_m: np.ndarray, q_prev: np.ndarray) -> tuple[np.ndarray, str]:

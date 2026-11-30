@@ -7,6 +7,8 @@ calibration; the MuJoCo parallel gripper's clamp axis agrees with it).
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import logging
 from dataclasses import dataclass
 
@@ -20,6 +22,7 @@ from ..perception.geometry import FisheyeCamera
 logger = logging.getLogger(__name__)
 
 DOWN = np.array([0.0, 0.0, -1.0])
+KEEP_OUT_MARGIN_M = 0.03  # re-look fingertips stay this far outside a keep-out object (sideways or above)
 # Bodies allowed to come close to the table during the final descent (the fingers must).
 _GRIPPER_BODIES = {"gripper", "clamp_right", "clamp_left"}
 
@@ -95,6 +98,8 @@ class TopDownPlanner:
     def plan_relook(
         self, target_m: np.ndarray, from_deg: np.ndarray, distance_m: tuple[float, float] = (0.12, 0.22),
         n_samples: int = 1500, seed: int = 0, min_parallax_deg: float = 10.0,
+        keep_out: tuple[np.ndarray, float, float] | None = None,
+        view_ok: Callable[[np.ndarray], bool] | None = None,
     ) -> np.ndarray:
         """Joints that put the camera 12-22 cm from the target, looking at it (near the image centre).
 
@@ -104,7 +109,9 @@ class TopDownPlanner:
         The photo from `from_deg` and the frames on the way are the other views for multi-view depth, so
         poses that see the target at least `min_parallax_deg` away from the line of sight at `from_deg`
         are preferred (flying straight at it gives no parallax at the target). If none is reachable the
-        best other pose is returned (depth then relies on the frames on the way, or falls back)."""
+        best other pose is returned (depth then relies on the frames on the way, or falls back).
+        keep_out: (centre xy, radius, top z) of an object the fingertips must not enter. view_ok(joints): False
+        for poses whose photo would not show the object whole (e.g. part of it behind the fingers)."""
         rng = np.random.default_rng(seed)
         target_m = np.asarray(target_m, dtype=float)
         c0 = self.cam.pose_in_base(self.kin, np.asarray(from_deg, dtype=float))[:3, 3]
@@ -114,6 +121,9 @@ class TopDownPlanner:
         best_score = [np.inf, np.inf]
         for _ in range(n_samples):
             tip = target_m + np.array([rng.uniform(-0.10, 0.04), rng.uniform(-0.05, 0.05), rng.uniform(0.04, 0.14)])
+            if keep_out is not None and tip[2] < keep_out[2] + KEEP_OUT_MARGIN_M \
+                    and np.linalg.norm(tip[:2] - keep_out[0]) < keep_out[1] + KEEP_OUT_MARGIN_M:
+                continue
             radial = np.append(tip[:2] - [0.0388, 0.0], 0.0)
             radial /= np.linalg.norm(radial)
             pitch = np.radians(rng.uniform(0.0, 50.0))
@@ -127,6 +137,8 @@ class TopDownPlanner:
             dist = float(np.linalg.norm(to_t))
             off_axis = float(np.degrees(np.arccos(np.clip(T[:3, 2] @ to_t / dist, -1, 1))))
             if not distance_m[0] <= dist <= distance_m[1] or off_axis > 20.0:
+                continue
+            if view_ok is not None and not view_ok(q):
                 continue
             score = off_axis + 0.2 * float(np.max(np.abs(q - from_deg))) / 10.0
             parallax = float(np.degrees(np.arccos(np.clip(ray0 @ to_t / dist, -1, 1))))
@@ -149,12 +161,13 @@ class TopDownPlanner:
     def plan_grasp(
         self, target_m: np.ndarray, object_axis: np.ndarray | None, from_deg: np.ndarray,
         pregrasp_height_m: float = 0.05, lift_height_m: float = 0.07, hover_axis_tol_deg: float = 20.0,
+        grasp_axis_tol_deg: float = 8.0,
     ) -> GraspPlan:
         """Straight-down grasp at `target_m` (fingertip point). The wrist roll makes the jaws close across
         `object_axis` (xy) if given. Pregrasp and lift are directly above the target.
 
         Straight down is only reachable with the fingertips low (<= ~6 cm at x ~ 0.25 m), so pregrasp and
-        lift may tilt up to `hover_axis_tol_deg`; only the grasp itself is held to 8 deg."""
+        lift may tilt up to `hover_axis_tol_deg`; the grasp itself to `grasp_axis_tol_deg`."""
         target_m = np.asarray(target_m, dtype=float)
         pre_p = target_m + [0, 0, pregrasp_height_m]
         lift_p = target_m + [0, 0, lift_height_m]
@@ -164,7 +177,8 @@ class TopDownPlanner:
             pre = self.kin.ik(pre_p, seed, approach_axis=DOWN, wrist_roll_deg=roll, axis_tol_deg=hover_axis_tol_deg)
             if not pre.success:
                 continue
-            grasp = self.kin.ik(target_m, pre.joints_deg, approach_axis=DOWN, wrist_roll_deg=roll, axis_tol_deg=8.0)
+            grasp = self.kin.ik(target_m, pre.joints_deg, approach_axis=DOWN, wrist_roll_deg=roll,
+                                axis_tol_deg=grasp_axis_tol_deg)
             lift = self.kin.ik(lift_p, pre.joints_deg, approach_axis=DOWN, wrist_roll_deg=roll, axis_tol_deg=hover_axis_tol_deg)
             if not (grasp.success and lift.success):
                 continue
@@ -193,6 +207,33 @@ class TopDownPlanner:
         if not path_is_safe(self.kin, self.cc, plan.lift_deg, self.rest, self.clearance - 0.01):
             raise GraspPlanningError("path from lift back to rest is unsafe")
         return plan
+
+
+def grasp_cross_section(points_base: np.ndarray, center_xy: np.ndarray, axis: np.ndarray | None,
+                        slab_m: float = 0.012, gap_m: float = 0.01) -> tuple[np.ndarray, float | None]:
+    """Where the jaws should close and how wide the object is there: the middle of the object's own slice
+    across `axis` nearest `center_xy` (the centre of a curved or hollow object can lie off it). Returns
+    (xy, width in m), width None if the slice is too sparse to measure."""
+    c = np.asarray(center_xy, float)[:2]
+    xy = points_base[:, :2]
+    if len(xy) < 10:
+        return c, None
+    if axis is None:
+        d = np.linalg.norm(xy - c, axis=1)
+        dirs = np.stack([np.cos(a := np.radians(np.arange(0, 180, 10))), np.sin(a)], 1)
+        ext = np.percentile(xy @ dirs.T, [2, 98], axis=0)
+        return (c if d.min() <= gap_m else xy[int(np.argmin(d))]), float((ext[1] - ext[0]).min())
+    across = np.array([-axis[1], axis[0]])
+    s, t = (xy - c) @ axis, (xy - c) @ across
+    sel = np.abs(s) < slab_m / 2
+    if sel.sum() < 5:
+        return c, None
+    tt = np.sort(t[sel])
+    cuts = np.flatnonzero(np.diff(tt) > gap_m)
+    segs = np.split(tt, cuts + 1)
+    seg = min(segs, key=lambda g: 0.0 if g[0] <= 0 <= g[-1] else min(abs(g[0]), abs(g[-1])))
+    lo, hi = np.percentile(seg, [2, 98]) if len(seg) >= 10 else (seg[0], seg[-1])
+    return c + across * (lo + hi) / 2, float(hi - lo)
 
 
 def grasp_height(top_z_m: float, min_tip_z_m: float = 0.010, depth_into_object_m: float = 0.025) -> float:

@@ -202,11 +202,17 @@ class GraspRunner:
         keep=True, sk.held says what is in the gripper."""
         rep, out, log = s.rep, s.out, s.log
         s.begin("relook")
-        relook = sk.plan_relook(est, q)
-        rep.step("relook", "active", detail={"target_deg": deg_list(relook)})
-        img, q, views = sk.look(relook, "relook")  # other views: the photo est came from + frames on the way
-        est, dbg, how = sk.relocate(img, q, name, est, "relook", views)
-        rep.step("relook", "done", detail={**est_detail(est), "found_by": how}, images=[out / "relook_locate.png"])
+        try:
+            relook = sk.plan_relook(est, q)
+        except SkillFailed as e:  # no closer view keeps clear of it: grasp from the measurement we have
+            relook, dbg = None, {}
+            rep.step("relook", "skipped", f"{e}; grasping from the first measurement")
+        if relook is not None:
+            rep.step("relook", "active", detail={"target_deg": deg_list(relook)})
+            img, q, views = sk.look(relook, "relook")  # other views: the photo est came from + frames on the way
+            est, dbg, how = sk.relocate(img, q, name, est, "relook", views)
+            rep.step("relook", "done", detail={**est_detail(est), "found_by": how},
+                     images=[out / "relook_locate.png"])
 
         s.begin("plan")
         plan, p = sk.plan_grasp(est, q, dbg, "relook")
@@ -215,7 +221,7 @@ class GraspRunner:
             ("lift (closed)", plan.lift_deg, 0.0)]))
         log["plan"] = p["raw"]
         s.save()
-        images = [out / "relook_grasp_overlay.jpg", out / "plan.png"]
+        images = [i for i in (out / "relook_grasp_overlay.jpg", out / "plan.png") if i.exists()]
         rep.step("plan", "done", detail=p["detail"], images=images)
         s.home_via_scan = False
 

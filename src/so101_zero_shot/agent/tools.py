@@ -32,6 +32,9 @@ MAX_LOOK_AROUNDS = 2  # the model's own three-view looks; more finds nothing new
 MAX_WAYPOINTS = 12
 PATH_SHORT_M = 0.015  # ending further than this from the last point = blocked on the way
 HAND_NEAR_M = 0.12  # a gripper path this close to a seen hand asks the person first
+PLACE_EDGE_M = 0.02  # place_at(on=...) keeps the held object's centre this far inside the base's edge
+RESTING_RISE_M = 0.01  # something on top of a base sticks up at least this far above it (else it is part of it, e.g. a lid)
+GRASP_TRIES = 2  # pick_up tries this often before reporting a miss
 
 
 def _fn(name: str, description: str, props: dict | None = None, required: list[str] | None = None) -> dict:
@@ -43,15 +46,17 @@ def _fn(name: str, description: str, props: dict | None = None, required: list[s
 ID = {"type": "string", "description": 'object number from the scene list, e.g. "3", or a hand, e.g. "H1"'}
 TOOL_SPECS = [
     _fn("look_around", "Scan the table from three camera angles (left, centre, right) and refresh the numbered "
-        "scene list. Use it when something you need is not in the list or things may have moved."),
+        "scene list. Use it when something you need is not in the list or things may have moved. what: a thing "
+        "the list is missing, to also search for by name (e.g. \"bowl\").",
+        {"what": {"type": "string"}}),
     _fn("look_at", "Move the camera close to one object or hand and measure it again (more accurate position, "
         "size and name).", {"id": ID}, ["id"]),
     _fn("find_hands", "Look for human hands in front of the robot (from the scan pose)."),
     _fn("pick_up", "Grasp an object from above and lift it; the robot keeps holding it. One object at a time.",
         {"id": ID}, ["id"]),
-    _fn("place_at", "Put the held object down at a point (cm, base frame): on the table, or on top of whatever "
-        "stands there.",
-        {"x_cm": {"type": "number"}, "y_cm": {"type": "number"}}, ["x_cm", "y_cm"]),
+    _fn("place_at", "Put the held object down: on top of another object (on = its number), or at a point (x_cm, "
+        "y_cm in the base frame) on the table or on whatever stands there. Says what it was set down on.",
+        {"x_cm": {"type": "number"}, "y_cm": {"type": "number"}, "on": ID}),
     _fn("move_gripper", "Move the gripper's fingertips through a list of points, in straight lines from one point to "
         "the next (it first travels high to the first point). Points are [x, y, z] in cm in the base frame, z = "
         "height above the table. Optionally open or close the gripper at the end; opening while holding an "
@@ -149,12 +154,12 @@ class Toolbox:
         return f"\nHolding {self.picked_id}: its bottom hangs about {h.hang_m * 100:.0f} cm below the fingertips."
 
     # ------------------------------------------------------------------ perception
-    def _look(self, q_cmd: np.ndarray | None, tag: str, hands: bool = True):
+    def _look(self, q_cmd: np.ndarray | None, tag: str, hands: bool = True, also: str | None = None):
         self._views += 1
         self.s.begin("look", q_cmd)
         img, q, views = self.sk.look(q_cmd, f"{tag}{self._views}")
         self.sk.save_photo(img, f"{tag}{self._views}")
-        view = self.scene.observe(img, q, self.sk.gripper_pct, hands=hands, views=views)
+        view = self.scene.observe(img, q, self.sk.gripper_pct, hands=hands, views=views, also=also)
         path = self.s.out / f"{tag}{self._views}_marks.jpg"
         cv2.imwrite(str(path), view.marked_bgr)
         self.s.log.setdefault("views", []).append({"tag": f"{tag}{self._views}", "joints_deg": q,
@@ -165,13 +170,13 @@ class Toolbox:
                          "not_measured": view.failures}, [path])
         return view, path
 
-    def t_look_around(self) -> ToolResult:
+    def t_look_around(self, what=None) -> ToolResult:
         if self.look_arounds >= MAX_LOOK_AROUNDS:
             return ToolResult(False, f"Already looked around {self.look_arounds} times; another look will not find "
                                      "anything new. Whatever is still not in the scene list is not on the table: "
                                      "call finish with success false and say so.")
         self.look_arounds += 1
-        return self._look_around()
+        return self._look_around(also=str(what).strip() or None if what else None)
 
     def check_scene(self, step_id: str) -> ToolResult:
         """Check the gripper, then look at the table from the centre view only (before planning, after an
@@ -182,14 +187,15 @@ class Toolbox:
         res = self._run(self._look_around, {"sides": LOOK_AROUND[:1]}, step_id)
         if dropped:
             res.text = dropped + "\n" + res.text
+        self.s.log.setdefault("checks", []).append({"step": step_id, "text": res.text})
         return res
 
-    def _look_around(self, sides=LOOK_AROUND) -> ToolResult:
+    def _look_around(self, sides=LOOK_AROUND, also: str | None = None) -> ToolResult:
         held = self.scene.held_object()
         since = self.scene.views
         panels, seen, views = [], [], []
         for side, pan in sides:
-            view, _ = self._look(self.sk.scan + np.array([pan, 0, 0, LOOK_TILT_DEG, 0]), "look")
+            view, _ = self._look(self.sk.scan + np.array([pan, 0, 0, LOOK_TILT_DEG, 0]), "look", also=also)
             panels.append((side, cv2.resize(view.marked_bgr, (640, 480))))
             seen += [o.name for o in view.objects if o.name not in seen]
             views.append(view)
@@ -232,8 +238,11 @@ class Toolbox:
             return ToolResult(False, f"already holding {self.picked_id}; put it down first")
         if o.reachable is False:
             return ToolResult(False, f"{o.name} is out of reach")
-        held = self.runner.grasp_steps(self.s, self.sk, o.est, o.label, self.sk.arm.read_joints(), keep=True,
-                                       approve=self.approve_grasp, place_back=False)
+        for _ in range(GRASP_TRIES):  # a miss may nudge the object: the next try looks again from close
+            held = self.runner.grasp_steps(self.s, self.sk, o.est, o.label, self.sk.arm.read_joints(), keep=True,
+                                           approve=self.approve_grasp, place_back=False)
+            if held:
+                break
         if not held:
             return ToolResult(False, f"missed {o.name}: the gripper closed on nothing.")
         self.picked_id = o.name
@@ -264,11 +273,11 @@ class Toolbox:
         return (f"The gripper is empty: {what} slipped out of it (the fingers closed on nothing). It probably fell "
                 "onto the table near where the gripper was; it is out of the scene list until it is seen again.")
 
-    def _after_release(self, where_m: np.ndarray | None) -> None:
+    def _after_release(self, where_m: np.ndarray | None, on: str | None = None) -> None:
         if self.picked_id is not None:
             try:
                 if where_m is not None:
-                    self.scene.moved(self.picked_id, where_m)
+                    self.scene.moved(self.picked_id, where_m, on)
                 else:
                     self.scene.forget(self.picked_id)
             except KeyError:
@@ -276,24 +285,96 @@ class Toolbox:
         self.scene.set_held(None, False)
         self.picked_id = None
 
-    def t_place_at(self, x_cm, y_cm) -> ToolResult:
+    def t_place_at(self, x_cm=None, y_cm=None, on=None) -> ToolResult:
         dropped = self.check_grip()
         if dropped:
             return ToolResult(False, dropped)
         if self.sk.held is None:
             return ToolResult(False, "not holding anything")
-        xy = np.array([float(x_cm), float(y_cm)]) / 100.0
         h = self._held_obj()
         held_r = 0.5 * max(h.length_m, h.width_m, 0.03) if h is not None else 0.025
-        on_z, under = self._surface_under(xy, held_r)
+        if on not in (None, "", "none", "table"):
+            base = self._obj(on)
+            if base.kind == "hand":
+                return ToolResult(False, "that is a person's hand; objects can only be set down on objects")
+            if base.held or base.name == self.picked_id:
+                return ToolResult(False, f"on is the object to set the held one down on, but {base.name} is the "
+                                         "held object itself. To set it on the table, give x_cm and y_cm instead.")
+            base = self._remeasure(base)
+            asked = None if x_cm is None or y_cm is None else np.array([float(x_cm), float(y_cm)]) / 100.0
+            held_w = 0.5 * max(min(h.length_m, h.width_m), 0.02) if h is not None else 0.015
+            xy, why = self._spot_on(base, asked, held_r, held_w)
+            if xy is None:
+                return ToolResult(False, f"cannot set it down on {base.name} ({base.label}): {why}. Use another "
+                                         "object, clear it, or move it closer first.")
+        elif x_cm is None or y_cm is None:
+            return ToolResult(False, "give on (the number of the object to set it down on) or both x_cm and y_cm")
+        else:
+            xy = np.array([float(x_cm), float(y_cm)]) / 100.0
+        on_base = on not in (None, "", "none", "table")
+        if on_base:
+            on_z, under = float(base.top_z_m), f"{base.name} ({base.label})"
+        else:
+            on_z, under = self._surface_under(xy, held_r)
         self.s.begin("place")
         where = self.sk.place_at(xy, on_z)
+        x_cm, y_cm = xy * 100
         at = f"x={float(x_cm):.0f} y={float(y_cm):.0f} cm"
-        on = f", on top of {under} ({on_z * 100:.0f} cm up)" if under else ""
+        on = f", on top of {under} ({on_z * 100:.0f} cm up)" if under else ", on the table (nothing under it)"
         self.s.rep.step("place", "done", f"at ({float(x_cm):.0f}, {float(y_cm):.0f}) cm{on}")
         name = self.picked_id
-        self._after_release(where)
+        self._after_release(where, base.name if on_base else None)
         return ToolResult(True, f"Put {name} down at {at}{on}.")
+
+    def _remeasure(self, o: SceneObject) -> SceneObject:
+        """Look at o from close before setting something on it (its top and centre from afar can be off, e.g.
+        when the gripper hid part of it); o unchanged if it cannot be looked at or is not seen."""
+        try:
+            q = self.sk.plan_relook(o.est, self.sk.arm.read_joints())
+        except SkillFailed:
+            return o
+        self._look(q, "placelook", hands=False)
+        try:
+            return self.scene.get(o.name)
+        except KeyError:
+            return o
+
+    def _spot_on(self, base: SceneObject, asked: np.ndarray | None, held_r: float,
+                 held_w: float) -> tuple[np.ndarray | None, str]:
+        """A reachable, free point on top of `base` to set the held object down (`held_w`: its narrow half-width):
+        the asked point if it is on base, else its centre, else points further out, the robot's side first;
+        never on something already resting on base. Returns (point, "") or (None, why not)."""
+        r = 0.5 * max(base.length_m, base.width_m, 0.02)
+        c = base.center_m[:2]
+        usable = max(r - PLACE_EDGE_M, 0.4 * r)  # a small base still gets spots a little off its centre
+        cands = [asked] if asked is not None and np.linalg.norm(asked - c) <= usable else []
+        toward = -c / max(float(np.linalg.norm(c)), 1e-6)  # toward the robot's base
+        for f in (0.0, 0.35, 0.7, 1.0):
+            for a in (0, 45, -45, 90, -90, 135, -135, 180) if f else (0,):
+                ca, sa = np.cos(np.radians(a)), np.sin(np.radians(a))
+                cands.append(c + f * usable * np.array([ca * toward[0] - sa * toward[1], sa * toward[0] + ca * toward[1]]))
+        under = self.scene._below(base)  # what base stands on cannot be on top of it
+        resting = [o for o in self.scene.objects.values()
+                   if o.name not in (base.name, self.picked_id) and o.name not in under and not o.held
+                   and o.kind != "hand"
+                   and np.linalg.norm(o.center_m[:2] - c) < r  # its middle is over base and it is not under it
+                   and o.top_z_m > base.top_z_m + RESTING_RISE_M]
+        # Each resting object's measured outline, moved to where it is now (it may have been placed there).
+        outlines = [o.est.points_base[:, :2] - o.est.center_base[:2] + o.center_m[:2] if len(o.est.points_base)
+                    else o.center_m[None, :2] for o in resting]
+        blocked, free = set(), 0
+        for xy in cands:
+            near = [o for o, pts in zip(resting, outlines) if np.linalg.norm(pts - xy, axis=1).min() < held_w + 0.01]
+            if near:
+                blocked.update(f"{o.name} ({o.label})" for o in near)
+                continue
+            free += 1
+            if self.sk.can_place(xy, base.top_z_m):
+                return xy, ""
+        if not free:
+            return None, f"{', '.join(sorted(blocked))} already covers it"
+        return None, (f"the arm cannot hold the object straight enough above it at {base.top_z_m * 100:.0f} cm up"
+                      + (f" (and {', '.join(sorted(blocked))} covers part of it)" if blocked else ""))
 
     def _surface_under(self, xy: np.ndarray, held_r: float) -> tuple[float, str]:
         """Height (m) of what the held object would come down on at xy, and what that is ("" = the table):

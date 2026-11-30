@@ -74,6 +74,19 @@ def _ycb_manifest() -> dict:
     return json.loads(path.read_text()) if path.exists() else {}
 
 
+def _convex_parts(mesh_obj: Path, slice_m: float = 0.02, max_parts: int = 8,
+                  overlap_m: float = 0.002) -> list[np.ndarray]:
+    """A scan's vertices cut into slices across its long (top-view) axis, each to be collided as its own
+    convex hull: exact for convex objects, close to the true shape for curved ones."""
+    v = np.array([ln.split()[1:4] for ln in mesh_obj.read_text().splitlines() if ln.startswith("v ")], float)
+    xy = v[:, :2] - v[:, :2].mean(0)
+    s = xy @ np.linalg.eigh(np.cov(xy.T))[1][:, 1]
+    n = int(np.clip(np.ceil(np.ptp(s) / slice_m), 1, max_parts))
+    edges = np.linspace(s.min(), s.max(), n + 1)
+    parts = [v[(s >= lo - overlap_m) & (s <= hi + overlap_m)] for lo, hi in zip(edges[:-1], edges[1:])]
+    return [p for p in parts if len(p) >= 4]
+
+
 def _add_object_pool(spec: mujoco.MjSpec) -> None:
     """Add the objects scenes can use (YCB scans, tower blocks, a plate) and the extra table looks. They
     start parked; SimWorld.arrange puts a scene's objects on the table. Without assets/so101/ycb only the
@@ -108,8 +121,13 @@ def _add_object_pool(spec: mujoco.MjSpec) -> None:
         material(f"{key}_mat", texture=f"{key}_tex", specular=0.2)
         spec.add_mesh(name=f"{key}_mesh", file=str(d / "mesh.obj"))
         b = body(key, *park(), 0.0005)  # the mesh's base is at its origin
+        # MuJoCo collides a mesh as its convex hull, which fills in curved shapes (a banana becomes a solid
+        # D); the scan is drawn as is and collides as the hulls of short slices along its length.
         b.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname=f"{key}_mesh", material=f"{key}_mat",
-                   mass=float(info["mass_kg"]), **obj)
+                   mass=float(info["mass_kg"]), contype=0, conaffinity=0, **obj)
+        for i, part in enumerate(_convex_parts(d / "mesh.obj")):
+            spec.add_mesh(name=f"{key}_part{i}", uservert=part.ravel().tolist())
+            b.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname=f"{key}_part{i}", group=3, mass=0.0, **obj)
     for name, half in TOWER_BLOCKS.items():
         material(f"{name}_mat", rgba=(*BLOCK_COLORS[len(spec.materials) % len(BLOCK_COLORS)], 1))
         b = body(name, *park(), half)
@@ -118,7 +136,21 @@ def _add_object_pool(spec: mujoco.MjSpec) -> None:
     name, r, hh = PLATE
     material("plate_mat", rgba=(0.95, 0.95, 0.93, 1), specular=0.3)
     b = body(name, *park(), hh)
-    b.add_geom(type=mujoco.mjtGeom.mjGEOM_CYLINDER, size=[r, hh, 0], material="plate_mat", mass=0.25, **obj)
+    # A real plate: a flat well and a rim sloping up around it (a plain disc reads as a white ball from above).
+    well, tilt, n = r - 0.02, np.radians(25.0), 24
+    b.add_geom(type=mujoco.mjtGeom.mjGEOM_CYLINDER, size=[well, hh / 2, 0], pos=[0, 0, -hh / 2],
+               material="plate_mat", mass=0.2, **obj)
+    half_w = 0.5 * (r - well) / np.cos(tilt)
+    for i in range(n):
+        a = 2 * np.pi * i / n
+        qz = np.array([np.cos(a / 2), 0, 0, np.sin(a / 2)])
+        qy = np.array([np.cos(-tilt / 2), 0, np.sin(-tilt / 2), 0])  # outer edge up
+        q = np.empty(4)
+        mujoco.mju_mulQuat(q, qz, qy)
+        rc = 0.5 * (r + well)
+        b.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[half_w, 1.15 * np.pi * rc / n, hh / 3],
+                   pos=[rc * np.cos(a), rc * np.sin(a), 0.5 * (r - well) * np.tan(tilt) - hh / 3],
+                   quat=q.tolist(), material="plate_mat", mass=0.05 / n, **obj)
 
 
 class SimWorld:
