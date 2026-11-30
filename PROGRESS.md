@@ -395,3 +395,88 @@ Next
 - knock: see whether better tool feedback (where the fingers touched) leads to a sideways push, without
   task hints in the prompt.
 - write: finish once the request is met instead of also placing the object.
+
+## 2026-11-27: 3D map tab, stacking with place_at
+
+- UI 3D map: the robot's fused scene map (perception/scene_map.py) as a point cloud with the listed objects
+  as numbered boxes, the live arm and the table grid; colour or height view.
+- place_at sets the held object down on top of whatever stands at the spot (instead of refusing a "taken"
+  spot) and clears it after release. The benchmark's "between" task became "place the blue cylinder on top
+  of the red cube" (stack).
+
+## 2026-11-27: Benchmark with scanned household objects (YCB), 4B vs 8B
+
+- assets/so101/make_ycb.py downloads 23 YCB scans (food, fruit, tools, utensils, distractors), settles each
+  into a stable resting pose in MuJoCo and writes ycb/ (git-ignored) with a manifest; mujoco_sim.py keeps them
+  as a parked pool. Strawberry and banana scaled down (0.8, 0.75) to fit the 46 mm gripper.
+- 10 tasks, each needing reasoning about real objects: write, calories (most calories), vitamin C, screw
+  (right tool), soup (utensil), knock over, stack, tower (three blocks in size order), fruit on the plate
+  (not the strawberry gelatin), missing object. Each scene is seeded: objects at random spots and turns, one
+  random unrelated object, random lighting, table colour and block colours; layouts keep the arm's rest
+  footprint clear and the needed objects reachable and outside the camera's blind spot.
+- Scoring from the sim's true poses. Missing object is a success only if the robot never tried to grab
+  anything and said it is not there; grabbing a wrong object and giving up is a fail.
+- `--resume DIR` finishes an interrupted run (finished runs are appended to results.jsonl as they end;
+  crashed runs are redone).
+
+Agent changes in the same round
+- One centre-view look before planning; the three-view look_around only when something is not found.
+- After every action (pick_up, place_at, move_gripper) the robot reads the grip, takes a photo, updates the
+  scene list (objects in plain sight that were not seen are dropped) and the model compares the scene with
+  the request. The conversation keeps only the newest photo and scene list (the 8B ran out of GPU memory
+  as they piled up).
+- Grip check: before placing and in every check, a gripper that holds nothing (load and opening) means the
+  object slipped; the model is told and the object leaves the list.
+- While holding, the scene map ignores the zone just below the fingertips (the held strawberry had become a
+  phantom obstacle at the place spot).
+- Home during a task is the scan pose; the folded rest pose is only for parking before torque off.
+
+| run (30 runs: 10 tasks x 3 scenes) | score |
+|---|---|
+| 4B (Qwen3-VL-4B, 4-bit) | 14.5 |
+| 8B (4-bit), before the per-step checks | 15 |
+| 8B (4-bit), with them (benchmark_20261127_224022) | 16 (53%) |
+
+(Earlier runs rescored with the strict missing-object rule. A 1-point difference is within the noise: the
+same model scored 7/10 and 4.5/10 on two scenes.)
+- 8B does the knowledge tasks (calories 3/3 before) far better than 4B (0/3); tower is 0/3 for every model.
+- Grip check caught 3 real slips (banana, strawberry, spoon); once the model picked the object up again.
+- Failure modes left: the model resends a refused call (same blocked move_gripper 8-10 times) until it runs
+  out of steps; after a slip it gives up ("not on the table") instead of looking; it keeps acting after the
+  request is met; it never refuses on the missing object (tries a substitute).
+
+## 2026-11-29: Grasp, place and scene memory improvements (patch from the second machine)
+
+- pick_up tries twice; the jaws close on the object's own cross-section (curved or hollow objects); objects
+  wider than the gripper are refused; the close look keeps the fingertips out of the object and the object
+  clear of the fingers, and a grasp goes ahead from the first measurement when no close look is reachable.
+- place_at(on=N) puts the held object on object N: a close look first, then a free reachable spot on its top;
+  replies say what it was set down on, and the scene list shows "on top of [N]".
+- Scene memory: measured colours per object, forgotten only after two looks in a row miss it (never while
+  something stands on it), averaged heights, duplicate entries merged, look_around(what=...) searches by name.
+- Crossings go as high as the scene map says is needed (up to 24 cm); looks with too few views for depth add
+  still photos with the base turned +-10 deg.
+- Sim: YCB objects collide as convex slices along their length (a banana was a solid D before); the plate
+  has a well and a rim; SAM also runs on the box alone.
+- Physics changed, so earlier benchmark scores are not a baseline any more.
+- This workstation: a system cuDNN built for CUDA 11 (/lib/x86_64-linux-gnu, package cudnn9-cuda-11) was
+  being loaded instead of the venv's (SAM crashed: "Cannot load symbol cublasLtCreate"). Fixed locally with
+  links libcudnn*.so.9.10.2 -> libcudnn*.so.9 in .venv/.../nvidia/cudnn/lib; a rebuilt venv needs them again.
+
+## 2026-11-30: Marker slipping out of the sim gripper, UI layout
+
+- Held still at the scan pose, the marker crept out of a full-force grip in 2-3 s and dropped. Cause: the
+  fingertips stopped level with the lying marker's middle (1 cm up), so only the pads' bottom edges pinched
+  it and squeezed it out like a wedge. Higher pad friction (2.5), rolling friction and noslip did not help
+  (dropped at 9.5 s, 9.5 s, at once). grasp_height now aims 4 mm below a low object's middle, never under
+  0.6 cm (was 1.0 cm): held 12 s plus a fast swing; "place the marker on the red cube" done in sim.
+  Real arm: the fingertips now go 4 mm lower; watch the first grasps of low objects.
+- UI: three panes on top (wrist camera with straightened / raw tabs, 3D map, live arm), controls across the
+  full width, model reasoning and steps side by side below.
+
+Next
+- Real-arm validation session: about 10 grasps of varied objects and 5 agent requests, recorded. Heights vs
+  ruler, the new grasp height, grip-check readings per object, camera latency, look tilt and map noise.
+- Agent: stop resent refused calls, refuse missing objects (label check in code), finish once the request is
+  met, look around after a slip.
+- Re-baseline the benchmark (new physics) on the 5090: 10 scenes per task, 8B full precision and 4-bit.
