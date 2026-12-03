@@ -2,23 +2,23 @@
 # Camera pose in the gripper (gripper_link) frame that makes the MuJoCo parallel gripper match the
 # real fingers in the image. Used only to mask the gripper; 3D geometry uses wrist_camera.yaml.
 T_gripper_camera:
-- - 0.048626
-  - -0.927793
-  - -0.369913
-  - 0.054066
-- - -0.997047
-  - -0.023049
-  - -0.073255
-  - 0.004437
-- - 0.05944
-  - 0.372383
-  - -0.926174
-  - -0.037593
+- - 0.049208
+  - -0.927754
+  - -0.369933
+  - 0.052392
+- - -0.997058
+  - -0.023835
+  - -0.072851
+  - 0.002355
+- - 0.058771
+  - 0.37243
+  - -0.926198
+  - -0.038501
 - - 0.0
   - 0.0
   - 0.0
   - 1.0
-iou: 0.835
-image: runs/grasp_20261125_131428/pick1.jpg
+iou: 0.841
+image: runs/calib_20261202_233221/fingers_closed.jpg
 open_pct: 0.0
-fitted: '2026-11-25T13:50:42'
+fitted: '2026-12-02T23:44:10'

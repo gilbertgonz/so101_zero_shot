@@ -96,8 +96,10 @@ def load_observations(session_dirs: list[Path], target: CharucoTarget, min_corne
 
 
 def calibrate(
-    obs: list[Observation], kin: SO101Kinematics, image_size: tuple[int, int], refine_intrinsics: bool = False
+    obs: list[Observation], kin: SO101Kinematics, image_size: tuple[int, int], refine_intrinsics: bool = False,
+    initial: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> CalibrationResult:
+    """`initial`: (K, D) of an earlier calibration of this camera, to start the lens solve from."""
     sessions = sorted({o.session for o in obs})
     for s in sessions:
         if sum(o.session == s for o in obs) < 3:
@@ -106,15 +108,28 @@ def calibrate(
         raise ValueError(f"only {len(obs)} usable frames; need at least 8 for fisheye intrinsics")
 
     # 1. Intrinsics.
+    # OpenCV's per-view starting poses (from homographies of the normalised corners) fail at random on
+    # some frame sets when the starting lens is a rough guess (OpenCV 5.1: "minimumHomographyPoints",
+    # rowRange asserts), so start from the previous calibration when there is one.
     w, h = image_size
-    K0 = np.array([[w / 3.0, 0, w / 2.0], [0, w / 3.0, h / 2.0], [0, 0, 1]])
-    flags = cv2.fisheye.CALIB_RECOMPUTE_EXTRINSIC | cv2.fisheye.CALIB_FIX_SKEW
-    rms, K, D, rvecs, tvecs = cv2.fisheye.calibrate(
-        [o.object_points.reshape(-1, 1, 3) for o in obs],
-        [o.corners.reshape(-1, 1, 2) for o in obs],
-        image_size, K0, np.zeros((4, 1)), flags=flags,
-        criteria=(cv2.TERM_CRITERIA_COUNT + cv2.TERM_CRITERIA_EPS, 200, 1e-10),
-    )
+    starts = []
+    if initial is not None:
+        starts.append((np.asarray(initial[0], float), np.asarray(initial[1], float).reshape(4, 1),
+                       cv2.fisheye.CALIB_USE_INTRINSIC_GUESS))
+    starts.append((np.array([[w / 3.0, 0, w / 2.0], [0, w / 3.0, h / 2.0], [0, 0, 1]]), np.zeros((4, 1)), 0))
+    for i, (K0, D0, extra) in enumerate(starts):
+        try:
+            rms, K, D, rvecs, tvecs = cv2.fisheye.calibrate(
+                [o.object_points.reshape(-1, 1, 3).astype(np.float64) for o in obs],
+                [o.corners.reshape(-1, 1, 2).astype(np.float64) for o in obs],
+                image_size, K0.copy(), D0.copy(),
+                flags=cv2.fisheye.CALIB_RECOMPUTE_EXTRINSIC | cv2.fisheye.CALIB_FIX_SKEW | extra,
+                criteria=(cv2.TERM_CRITERIA_COUNT + cv2.TERM_CRITERIA_EPS, 200, 1e-10),
+            )
+            break
+        except cv2.error:
+            if i == len(starts) - 1:
+                raise
     T_cam_board = [_to_T(r, t) for r, t in zip(rvecs, tvecs)]
     T_base_hand = [kin.fk(o.joints_deg, HAND_FRAME) for o in obs]
 
