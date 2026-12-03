@@ -77,7 +77,7 @@ perception:
   look:
     frames: 6              # frames from the move used with each photo
     min_step_m: 0.01       # keep a frame once the camera moved this far since the last one
-    camera_latency_s: 0.0  # frame timestamp minus exposure time; measure on the real camera
+    camera_latency_s: 0.04 # frame timestamp minus exposure time; measured 30-70 ms on 2026-12-03 (base swings vs board)
   rectified_size: [960, 720]
   rectified_hfov_deg: 100.0
   table_z_m: 0.0   # the base sits on the table

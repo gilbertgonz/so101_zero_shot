@@ -2,8 +2,7 @@
 
 Requests go to the agent (any task: it looks, plans and runs tools); the direct grasp pipeline (a named
 object, or one clicked in the camera view) is still there as a quick shortcut. Nothing asks for approval
-unless "require approval" is ticked (off by default): then the plan, each grasp and moves near a hand wait
-for an OK.
+unless "require approval" is ticked (off by default): then the plan and each grasp wait for an OK.
 
 Threads: models load in the background at startup; the arm monitor reads joints at 10 Hz (the bus is
 locked, so this is safe during motion); the robot view renders the current pose (plus a ghost of the
@@ -191,7 +190,6 @@ class UiReporter:
     CONFIRM_TEXT = {  # kind -> (title, approve label, decline label)
         "grasp": ("Approve grasp?", "Approve grasp", "Cancel"),
         "plan": ("Approve the agent's plan?", "Approve plan", "Cancel (return to rest)"),
-        "hand": ("Move near a person's hand?", "Go ahead", "Don't"),
     }
 
     def confirm(self, kind, prompt, images=None):
@@ -469,7 +467,7 @@ class Backend:
             for o in objs:
                 axis = o.axis_xy if o.axis_xy is not None else np.array([1.0, 0.0])
                 out["objects"].append({
-                    "name": o.name, "label": o.label, "kind": o.kind, "held": bool(o.held),
+                    "name": o.name, "label": o.label, "held": bool(o.held),
                     "center_cm": [round(float(v) * 100, 1) for v in o.center_m[:3]],
                     "top_cm": round(float(o.top_z_m) * 100, 1),
                     "length_cm": round(float(o.length_m) * 100, 1), "width_cm": round(float(o.width_m) * 100, 1),

@@ -1,14 +1,13 @@
 """Scene understanding: every object in view, numbered, measured in 3D, remembered across views.
 
 One look (Scene.observe):
-  1. the VLM lists every object (box + short label) and, separately, every human hand
+  1. the VLM lists every object (box + short label)
   2. SAM masks each one, one multi-view depth pass measures them all (Locator.measure_many)
   3. results merge into the scene memory by 3D position, so an object keeps its number as the camera moves
   4. a set-of-marks image (mask outlines + numbers) is drawn for the agent and the UI
 
 Facts are computed here, in geometry, so the planner only reasons over them: footprint size, height,
-left/right, distance, which objects a hand covers. Hands are replaced on every look (people move);
-objects stay in memory until the robot moves them or they are seen elsewhere.
+left/right, distance. Objects stay in memory until the robot moves them or they are seen elsewhere.
 """
 
 from __future__ import annotations
@@ -21,16 +20,15 @@ import cv2
 import numpy as np
 
 from .locate import Locator, ObjectEstimate, OtherViews, PerceptionError
-from .pointer import DETECT_HANDS, DETECT_OBJECTS, Detection
+from .pointer import DETECT_OBJECTS, Detection
 
 logger = logging.getLogger(__name__)
 
-MERGE_DIST_M = 0.035  # same kind, centres closer than this (or inside each other's footprint) = same thing
+MERGE_DIST_M = 0.035  # centres closer than this (or inside each other's footprint) = same thing
 MERGE_SIZE_W = 0.5  # of several matches, the closest by centre distance + this x footprint length and width differences
 MAX_RANGE_M = 0.60  # measured centres further than this from the base are depth errors / background
 SIGHT_MARGIN = 0.08  # share of the image width / height near the edge that does not count as "in sight"
 SIGHT_GRIPPER_PX = 40  # ... nor this close to the gripper in the image (a held object hangs below it)
-HAND_COVER_GROW_M = 0.01  # a hand's footprint is grown by this when checking what it covers
 COVER_RISE_M = 0.005  # an object seen over another's footprint and this much higher stands on it
 HELD_MATCH_M = 0.07  # while holding something, a detection this close to the fingertips is the held object
 HELD_ROWS_PX = 40  # ... and so is one with the fingers on both sides of it, at its centre row or this far below,
@@ -104,7 +102,6 @@ def footprint(points_base: np.ndarray) -> tuple[float, float, np.ndarray | None]
 class SceneObject:
     id: int
     label: str
-    kind: str  # object | hand
     center_m: np.ndarray  # top-surface centre (base frame)
     top_z_m: float
     length_m: float
@@ -117,7 +114,6 @@ class SceneObject:
     last_seen: float = field(default_factory=time.time)
     view: int = 0  # number of the look it was last seen in
     held: bool = False  # in the gripper
-    covered_by_hand: float = 0.0  # share of its footprint under a hand (objects only)
     reachable: bool | None = None
     colors: list[str] = field(default_factory=list)  # main colours measured from its pixels
     misses: int = 0  # looks in a row that should have seen it and did not
@@ -137,7 +133,7 @@ class SceneObject:
 
     @property
     def name(self) -> str:
-        return ("H" if self.kind == "hand" else "") + str(self.id)
+        return str(self.id)
 
     def describe(self) -> str:
         c = self.center_m * 100
@@ -145,17 +141,12 @@ class SceneObject:
         dist = float(np.hypot(c[0], c[1]))
         parts = [f'[{self.name}] "{self.label}"'] + ([f"looks {' and '.join(self.colors)}"] if self.colors else [])
         parts += [f"at x={c[0]:.0f} y={c[1]:+.0f} cm ({side}, {dist:.0f} cm from the base)"]
-        if self.kind == "hand":
-            parts.append(f"{self.top_z_m * 100:.0f} cm above the table")
-        else:
-            parts.append(f"{self.length_m * 100:.0f} x {self.width_m * 100:.0f} cm footprint, "
-                         f"about {self.top_z_m * 100:.0f} cm tall")
+        parts.append(f"{self.length_m * 100:.0f} x {self.width_m * 100:.0f} cm footprint, "
+                     f"about {self.top_z_m * 100:.0f} cm tall")
         if self.rests_on and not self.held:
             parts.append(f"on top of [{self.rests_on}] (the robot set it there)")
         if self.held:
             parts.append("IN THE GRIPPER")
-        if self.covered_by_hand > 0.05:
-            parts.append(f"{self.covered_by_hand:.0%} under a hand")
         if self.misses:
             parts.append("not seen in the latest look")
         if self.reachable is False:
@@ -163,11 +154,11 @@ class SceneObject:
         return ", ".join(parts)
 
     def summary(self) -> dict:
-        return {"id": self.name, "label": self.label, "kind": self.kind,
+        return {"id": self.name, "label": self.label,
                 "center_cm": [round(float(v) * 100, 1) for v in self.center_m],
                 "top_cm": round(self.top_z_m * 100, 1),
                 "size_cm": [round(self.length_m * 100, 1), round(self.width_m * 100, 1)],
-                "seen": self.seen, "held": self.held, "covered_by_hand": round(self.covered_by_hand, 2),
+                "seen": self.seen, "held": self.held,
                 "reachable": self.reachable}
 
 
@@ -193,37 +184,32 @@ class Scene:
         self.locator = locator
         self.workspace_check = workspace_check
         self.objects: dict[int, SceneObject] = {}
-        self.hands: dict[int, SceneObject] = {}
         self._next_id = 1
-        self._next_hand = 1
         self.views = 0
         self.last_view: View | None = None
 
     # ------------------------------------------------------------------ memory
     def clear(self) -> None:
         self.objects.clear()
-        self.hands.clear()
-        self._next_id = self._next_hand = 1
+        self._next_id = 1
         self.views = 0
         self.last_view = None
 
     def get(self, ref) -> SceneObject:
-        """Look up by number (3, "3", "[3]") or hand name ("H1"); KeyError with the known names."""
-        s = str(ref).strip().strip("[]#").upper()
+        """Look up by number (3, "3", "[3]"); KeyError with the known names."""
+        s = str(ref).strip().strip("[]#")
         try:
-            if s.startswith("H"):
-                return self.hands[int(s[1:])]
             return self.objects[int(s)]
         except (KeyError, ValueError):
             known = [o.name for o in self.all()]
             raise KeyError(f"no object {ref!r} in the scene (known: {', '.join(known) or 'none'})") from None
 
     def all(self) -> list[SceneObject]:
-        return list(self.objects.values()) + list(self.hands.values())
+        return list(self.objects.values())
 
     def forget(self, ref) -> None:
         o = self.get(ref)
-        (self.hands if o.kind == "hand" else self.objects).pop(o.id, None)
+        self.objects.pop(o.id, None)
 
     def prune_unseen(self, since_view: int, views: list[View]) -> list[str]:
         """Forget objects (not the held one) that one of `views` (the looks after view number `since_view`)
@@ -348,7 +334,6 @@ class Scene:
         lines = [o.describe() + "".join(f", {n}" for n in notes[o.id]) for o in objs]
         if lines:
             lines.insert(0, "Objects, closest to the robot first:")
-        lines += [h.describe() for h in self.hands.values()]
         return "\n".join(lines) if lines else "(nothing seen yet)"
 
     def _projects_into(self, o: SceneObject, est: ObjectEstimate, grow_px: int = 12) -> bool:
@@ -365,21 +350,21 @@ class Scene:
         y0, y1, x0, x1 = max(0, v - grow_px), min(h, v + grow_px + 1), max(0, u - grow_px), min(w, u + grow_px + 1)
         return bool(est.mask[y0:y1, x0:x1].any())
 
-    def _merge(self, est: ObjectEstimate, label: str, kind: str, q: np.ndarray, cam_dist: float,
+    def _merge(self, est: ObjectEstimate, label: str, q: np.ndarray, cam_dist: float,
                taken: set[int] | None = None, colors: list[str] | None = None) -> SceneObject:
-        """Match to a remembered object (same kind, close, compatible label, not already matched in this
-        view) and update it, or remember a new one."""
+        """Match to a remembered object (close, compatible label, not already matched in this view) and
+        update it, or remember a new one."""
         length, width, axis = footprint(est.points_base)
-        store = self.hands if kind == "hand" else self.objects
+        store = self.objects
         best, best_d = None, np.inf
         for o in store.values():
             if o.held or (taken is not None and o.id in taken):
                 continue
-            if kind == "object" and not same_kind_of_thing(o.label, label):
+            if not same_kind_of_thing(o.label, label):
                 continue
             d = float(np.linalg.norm(o.center_m[:2] - est.center_base[:2]))
             lim = max(MERGE_DIST_M, 0.5 * min(max(o.length_m, length), 0.12))
-            if d >= lim and (kind != "object" or d > 0.10 or not self._projects_into(o, est)):
+            if d >= lim and (d > 0.10 or not self._projects_into(o, est)):
                 continue
             # Footprint agreement too: something set in the middle of a plate has about the plate's centre.
             d += MERGE_SIZE_W * (abs(max(o.length_m, o.width_m) - max(length, width))
@@ -387,11 +372,8 @@ class Scene:
             if d < best_d:
                 best, best_d = o, d
         if best is None:
-            if kind == "hand":
-                oid, self._next_hand = self._next_hand, self._next_hand + 1
-            else:
-                oid, self._next_id = self._next_id, self._next_id + 1
-            best = SceneObject(oid, label, kind, est.center_base.copy(), est.top_z_m, length, width, axis, est,
+            oid, self._next_id = self._next_id, self._next_id + 1
+            best = SceneObject(oid, label, est.center_base.copy(), est.top_z_m, length, width, axis, est,
                                np.asarray(q).copy(), cam_dist, colors=list(colors or []))
             best.add_top(est)
             store[oid] = best
@@ -414,7 +396,7 @@ class Scene:
         best.last_seen = time.time()
         best.view = self.views
         best.misses = 0
-        if self.workspace_check is not None and kind == "object":
+        if self.workspace_check is not None:
             try:
                 self.workspace_check(np.array([best.center_m[0], best.center_m[1], 0.01]))
                 best.reachable = True
@@ -436,7 +418,7 @@ class Scene:
         """Two entries for one thing (e.g. listed under two names): same place, height and footprint. Keeps the
         older number with the newer measurement. Returns (forgotten, kept) pairs."""
         out = []
-        objs = sorted((o for o in self.objects.values() if not o.held and o.kind == "object"), key=lambda o: o.id)
+        objs = sorted((o for o in self.objects.values() if not o.held), key=lambda o: o.id)
         for i, a in enumerate(objs):
             for b in objs[i + 1:]:
                 if a.id not in self.objects or b.id not in self.objects:
@@ -461,76 +443,47 @@ class Scene:
                     out.append((b, a))
         return out
 
-    def _hand_cover(self) -> None:
-        """Share of each object's footprint (its measured points, top view) under a hand's footprint."""
-        hulls = []
-        for h in self.hands.values():
-            xy = (h.est.points_base[:, :2] * 1000).astype(np.float32)  # mm
-            if len(xy) >= 3:
-                hulls.append(cv2.convexHull(xy))
-        for o in self.objects.values():
-            if not hulls:
-                o.covered_by_hand = 0.0
-                continue
-            pts = o.est.points_base[:, :2] * 1000
-            pts = pts[:: max(1, len(pts) // 200)]
-            covered = np.zeros(len(pts), bool)
-            for hull in hulls:
-                covered |= np.array([cv2.pointPolygonTest(hull, (float(x), float(y)), True) > -HAND_COVER_GROW_M * 1000
-                                     for x, y in pts])
-            o.covered_by_hand = float(covered.mean()) if len(pts) else 0.0
-
     # ------------------------------------------------------------------ perception
     def observe(self, fisheye_bgr: np.ndarray, joints_deg: np.ndarray, gripper_pct: float = 0.0,
-                hands: bool = True, views: OtherViews | None = None, also: str | None = None) -> View:
+                views: OtherViews | None = None, also: str | None = None) -> View:
         """Find, measure and remember everything in this photo (`views`: other photos or frames of the scene
-        for metric depth; `also`: a thing to search for by name as well, which the general list can miss).
-        Hands seen before are replaced."""
+        for metric depth; `also`: a thing to search for by name as well, which the general list can miss)."""
         self.views += 1
         rect_bgr = self.locator.rect.rectify(fisheye_bgr)
         rgb = cv2.cvtColor(rect_bgr, cv2.COLOR_BGR2RGB)
         pointer = self.locator.pointer
-        dets: list[tuple[str, Detection]] = [("object", d) for d in pointer.detect(rgb, DETECT_OBJECTS)]
+        dets: list[Detection] = list(pointer.detect(rgb, DETECT_OBJECTS))
         if also:
             for d in pointer.detect(rgb, f"every {also}"):
-                if not any(_iou(d.box_px, g.box_px) > 0.5 for _, g in dets):
-                    dets.append(("object", d))
-        if hands:
-            dets += [("hand", d) for d in pointer.detect(rgb, DETECT_HANDS)]
-            # The object list sometimes includes the hand too: drop object boxes that are mostly a hand box.
-            hand_boxes = [d.box_px for k, d in dets if k == "hand"]
-            dets = [(k, d) for k, d in dets if k == "hand" or not any(_inside(d.box_px, hb) > 0.7 for hb in hand_boxes)]
+                if not any(_iou(d.box_px, g.box_px) > 0.5 for g in dets):
+                    dets.append(d)
         failures: list[str] = []
         seen: list[SceneObject] = []
         masks: list[np.ndarray] = []
-        if hands:
-            self.hands.clear()
         taken: set[int] = set()
         held = self.held_object()
         tip = self.locator.kin.fk(np.asarray(joints_deg, float))[:3, 3] if held is not None else None
         if dets:
-            ests, dbg = self.locator.measure_many(fisheye_bgr, joints_deg, [(d.label, d.as_pointing()) for _, d in dets],
+            ests, dbg = self.locator.measure_many(fisheye_bgr, joints_deg, [(d.label, d.as_pointing()) for d in dets],
                                                   gripper_pct=gripper_pct, views=views)
             T = dbg["T_base_cam"]
-            for (kind, d), est in zip(dets, ests):
+            for d, est in zip(dets, ests):
                 if isinstance(est, PerceptionError):
                     failures.append(f"{d.label}: {est}")
                     continue
-                if kind == "object" and tip is not None and self._is_held(est, tip, gripper_pct):
+                if tip is not None and self._is_held(est, tip, gripper_pct):
                     failures.append(f"{d.label}: in the gripper, taken as the held object {held.name}")
                     continue
                 if np.hypot(*est.center_base[:2]) > MAX_RANGE_M or est.center_base[0] < 0.0:
                     failures.append(f"{d.label}: measured {np.round(est.center_base * 100)} cm, beyond the table")
                     continue
                 cam_dist = float(np.linalg.norm(est.center_base - T[:3, 3]))
-                colors = color_names(rect_bgr, est.mask) if kind == "object" else []
-                o = self._merge(est, d.label, kind, joints_deg, cam_dist, taken if kind == "object" else None, colors)
-                if kind == "object":
-                    taken.add(o.id)
+                colors = color_names(rect_bgr, est.mask)
+                o = self._merge(est, d.label, joints_deg, cam_dist, taken, colors)
+                taken.add(o.id)
                 if o not in seen:
                     seen.append(o)
                     masks.append(est.mask)
-        self._hand_cover()
         for gone, kept in self._merge_duplicates():
             if gone in seen:
                 i = seen.index(gone)
@@ -555,24 +508,16 @@ def _iou(a: np.ndarray, b: np.ndarray) -> float:
     return float(ix * iy / max(union, 1e-6))
 
 
-def _inside(a: np.ndarray, b: np.ndarray) -> float:
-    """Share of box a's area inside box b."""
-    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
-    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
-    area = max((a[2] - a[0]) * (a[3] - a[1]), 1e-6)
-    return float(ix * iy / area)
-
-
 def draw_marks(rect_bgr: np.ndarray, objects: list[SceneObject], masks: list[np.ndarray]) -> np.ndarray:
     """Set-of-marks image: each object's mask (in this view) outlined, with its number on a filled tag."""
     img = rect_bgr.copy()
     overlay = img.copy()
     for o, mask in zip(objects, masks):
-        color = (40, 200, 255) if o.kind == "hand" else PALETTE[(o.id - 1) % len(PALETTE)]
+        color = PALETTE[(o.id - 1) % len(PALETTE)]
         overlay[mask] = color
     img = cv2.addWeighted(overlay, 0.3, img, 0.7, 0)
     for o, mask in zip(objects, masks):
-        color = (40, 200, 255) if o.kind == "hand" else PALETTE[(o.id - 1) % len(PALETTE)]
+        color = PALETTE[(o.id - 1) % len(PALETTE)]
         cs, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cv2.drawContours(img, cs, -1, color, 2)
         ys, xs = np.nonzero(mask)

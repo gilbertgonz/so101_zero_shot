@@ -176,7 +176,7 @@
         <input id="prompt" type="text" placeholder='Ask the robot to do something ("knock over the blue cylinder", "put the red cube next to the yellow ball")' autocomplete="off">
         <button class="btn agentbtn" id="agentbtn" title="The robot looks around, makes a plan, then carries it out">Ask</button>
         <label class="keep" title="Save this run as an episode (camera frames + robot state + outcome)"><input type="checkbox" id="record"> record</label>
-        <label class="keep" title="Ask before acting: the plan, each grasp, moving near a hand. Off: the robot goes ahead without asking."><input type="checkbox" id="approval"> require approval</label>
+        <label class="keep" title="Ask before acting: the plan and each grasp. Off: the robot goes ahead without asking."><input type="checkbox" id="approval"> require approval</label>
         <button class="btn stop" id="stop" title="Hold, then return to rest. Press again while returning to cut torque where it is.">Stop</button>
         <button class="btn estop" id="estop" title="Disable torque immediately: the arm drops onto its stops.">E-STOP</button>
       </div>
@@ -455,7 +455,7 @@ const map3d = (() => {
     line([0, 0, 0], [0, 0, 6], [0.31, 0.55, 1]);
     for (const o of (data && data.objects) || []) {
       const [cx, cy] = o.center_cm, top = Math.max(o.top_cm, 0.5);
-      const col = o.kind === "hand" ? [0.94, 0.33, 0.31] : (o.held ? [0, 0.86, 1] : [0.94, 0.71, 0.16]);
+      const col = o.held ? [0, 0.86, 1] : [0.94, 0.71, 0.16];
       const a = norm([o.axis[0], o.axis[1], 0]), p = [-a[1], a[0], 0], hl = o.length_cm / 2, hw = o.width_cm / 2;
       const corner = (i, z) => { const sl = (i === 0 || i === 3) ? -1 : 1, sw = i < 2 ? -1 : 1;
         return [cx + a[0] * hl * sl + p[0] * hw * sw, cy + a[1] * hl * sl + p[1] * hw * sw, z]; };
@@ -521,7 +521,7 @@ const map3d = (() => {
       ctx.fillStyle = color; ctx.textAlign = "center"; ctx.fillText(text, s[0], s[1] - 3 * dpr); };
     for (const o of (data && data.objects) || [])
       label([o.center_cm[0], o.center_cm[1], Math.max(o.top_cm, 0.5) + 1.5], `[${o.name}] ${o.label}${o.held ? " (held)" : ""}`,
-            o.kind === "hand" ? "#ef5350" : (o.held ? "#00dcff" : "#f0b429"));
+            o.held ? "#00dcff" : "#f0b429");
     label([7.5, 0, 0], "x forward", "#ef5350"); label([0, 7.5, 0], "y left", "#39c07f");
     const arm = (data && data.arm) || []; if (arm.length) label(arm[arm.length - 1], "gripper", "#00dcff");
   }
@@ -538,7 +538,7 @@ const map3d = (() => {
         if (!data.version) { npts = 0; version = ""; }
         buildOverlay();
         $("mapempty").style.display = npts ? "none" : "flex";
-        const objs = data.objects.filter(o => o.kind !== "hand").length;
+        const objs = data.objects.length;
         $("mapinfo").innerHTML = npts
           ? `<b>${npts.toLocaleString()}</b> surface points from <b>${data.views}</b> photo${data.views === 1 ? "" : "s"}`
             + (objs ? `, <b>${objs}</b> listed object${objs === 1 ? "" : "s"} (boxes)` : "")

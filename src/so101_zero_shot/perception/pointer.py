@@ -187,7 +187,6 @@ DETECT_PROMPT = (
 )
 DETECT_OBJECTS = ("every separate object lying on the table (not the table, not the robot's own gripper "
                   "fingers at the bottom of the image, not shadows)")
-DETECT_HANDS = "every human hand"
 
 
 @dataclass

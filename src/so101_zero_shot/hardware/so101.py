@@ -35,6 +35,15 @@ MOTOR_IDS: dict[str, int] = {name: i + 1 for i, name in enumerate((*ARM_JOINTS, 
 # wrist_roll is calibrated over a full turn, so its limits come from here rather than calibration.
 WRIST_ROLL_LIMITS_DEG = (-157.0, 162.0)
 LIMIT_MARGIN_DEG = 4.0
+# How far past the point where the jaws stop on an object the gripper is commanded (% of the opening range).
+# Load is ~75 (0.1 % units) per 1 % (measured 2026-12-03): 1.5 % squeezes at ~10 %, clear of HELD_MIN_LOAD (5 %)
+# below and the gripper's Overload_Torque (25 %) above.
+GRIP_SQUEEZE_PCT = 1.5
+# Joints gravity pulls on (shoulder_lift, elbow_flex, wrist_flex): only these get move_to's sag correction.
+SAG_JOINTS = np.array([m in ("shoulder_lift", "elbow_flex", "wrist_flex") for m in ARM_JOINTS])
+# A joint working above this |Present_Load| (0.1 % of max torque) gets no more sag correction. Normal moves
+# peaked at ~36 %; the 2026-12-02 brown-out came with 44-54 % on the shoulder and the base.
+MAX_CORRECTION_LOAD = 450.0
 
 _TICKS_PER_DEG = (RESOLUTION - 1) / 360.0
 
@@ -290,8 +299,9 @@ class SO101Arm:
         With the low P gain used to avoid shaking, gravity leaves a steady error (5 deg on the elbow
         in the scan pose, ~2 cm at the tip). Since the encoders are on the output shafts, the error is
         measured directly; `compensate` re-commands target + accumulated error a few times, with the
-        offset capped at `max_correction_deg` per joint so it cannot push hard against an obstacle.
-        Pass `compensate=False` for moves that are expected to end in contact.
+        offset capped at `max_correction_deg` per joint, on the joints gravity loads only and never on a joint
+        already working hard (see _compensate_sag). Pass `compensate=False` for moves that are
+        expected to end in contact.
 
         Returns the final joint error (target - measured) in degrees. Raises ValueError for targets
         outside the soft limits before moving at all.
@@ -318,16 +328,51 @@ class SO101Arm:
 
         err = self._wait_settled(target, settle_tol_deg, settle_timeout_s)
         if compensate:
-            command = target.copy()
-            for _ in range(correction_iters):
-                if np.max(np.abs(err)) <= settle_tol_deg:
-                    break
-                command = target + np.clip(command - target + err, -max_correction_deg, max_correction_deg)
-                self._send(command, None)
-                err = self._wait_settled(target, settle_tol_deg, 0.4)
+            err = self._compensate_sag(target, err, settle_tol_deg, max_correction_deg, correction_iters)
         if np.max(np.abs(err)) > settle_tol_deg:
             logger.warning("move_to did not settle: error per joint (deg) = %s", np.round(err, 1))
         return err
+
+    def _compensate_sag(self, target: np.ndarray, err: np.ndarray, tol_deg: float, max_correction_deg: float,
+                        iters: int) -> np.ndarray:
+        """Re-command target + accumulated error on the joints gravity pulls on, so their sag is taken out.
+
+        The base pan and wrist roll turn about axes gravity does not load: an error left there is friction or
+        something in the way, so they get no correction (on 2026-12-02 pushing the pan 10 deg into a taut
+        cable, together with the shoulder, browned out the servo bus). A joint already working above
+        MAX_CORRECTION_LOAD gets no more correction either. Sticky joints need a few degrees of correction
+        before they move, so how far a joint followed its correction cannot tell sag from an obstacle."""
+        correction = np.zeros_like(target)
+        frozen = ~SAG_JOINTS
+        for _ in range(iters):
+            if np.max(np.abs(err[~frozen]), initial=0.0) <= tol_deg:
+                break
+            try:
+                load = self._steady_load()
+            except FeetechError as e:
+                logger.warning("move_to: no load reading (%s); stopping the sag correction", e)
+                break
+            # Only a joint already pushed past its target counts: right after a move the load spikes briefly.
+            heavy = ~frozen & (correction != 0) & (load > MAX_CORRECTION_LOAD)
+            if heavy.any():
+                frozen = frozen | heavy
+                correction[heavy] = 0.0
+                logger.warning("move_to: %s working at %s %% load; not pushing it further (blocked?)",
+                               [ARM_JOINTS[i] for i in np.flatnonzero(heavy)], np.round(load[heavy] / 10).astype(int))
+            correction = np.where(frozen, correction, np.clip(correction + err, -max_correction_deg, max_correction_deg))
+            self._send(target + correction, None)
+            err = self._wait_settled(target, tol_deg, 0.4)
+        return err
+
+    def _steady_load(self) -> np.ndarray:
+        """|Present_Load| per arm joint, the lower of two reads 50 ms apart (a held push, not a spike)."""
+        reads = []
+        for i in range(2):
+            if i:
+                time.sleep(0.05)
+            raw = self.bus.sync_read("Present_Load", list(ARM_JOINTS))
+            reads.append(np.abs([float(raw[m]) for m in ARM_JOINTS]))
+        return np.minimum(*reads)
 
     def _wait_settled(self, target: np.ndarray, tol_deg: float, timeout_s: float) -> np.ndarray:
         """Poll until within tolerance or the joints stop moving (or timeout). Returns target - measured."""
@@ -356,8 +401,30 @@ class SO101Arm:
             self.bus.sync_write("Goal_Position", goal)
             self._note_command(goal)
             time.sleep(1.0 / self.control_hz)
-        time.sleep(0.3)
-        return self.read_gripper()
+        pos = self._wait_gripper_still()
+        if pos > pct + GRIP_SQUEEZE_PCT:
+            # Stopped on an object. The squeeze grows with (position - goal), so a goal far past the object
+            # (a thick object, goal = closed) trips the servo's overload protection (2026-12-03, a plug at
+            # 4 %: load 20-29 %, Overload_Torque 25 %) and drops it. Hold just past where the jaws stopped.
+            goal = {GRIPPER: self.gripper_to_ticks(pos - GRIP_SQUEEZE_PCT)}
+            self.bus.sync_write("Goal_Position", goal)
+            self._note_command(goal)
+            pos = self._wait_gripper_still()
+        return pos
+
+    def _wait_gripper_still(self, timeout_s: float = 1.0) -> float:
+        """Opening (%) once the jaws stop moving (or after `timeout_s`)."""
+        time.sleep(0.1)
+        prev = self.read_gripper()
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            self._check_stop()
+            time.sleep(0.1)
+            pos = self.read_gripper()
+            if abs(pos - prev) < 0.2:
+                return pos
+            prev = pos
+        return prev
 
     def hold(self) -> None:
         """Re-command the present position (stops any motion in progress)."""
