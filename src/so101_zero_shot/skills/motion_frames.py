@@ -73,14 +73,15 @@ class MotionFrames:
         while not self._stop.is_set():
             t0 = time.monotonic()
             try:
-                q = np.asarray(self.arm.read_joints(), dtype=float)
+                # Stamped where the joints are read (on the edge computer when the arm is remote), on the
+                # same clock as the camera frames.
+                stamp, q = self.arm.read_joints_stamped()
             except Exception as e:  # noqa: BLE001 - a bus hiccup or a stop: keep what we have
                 logger.debug("joint sample failed: %s", e)
                 time.sleep(self.joint_period)
                 continue
-            t1 = time.monotonic()
             with self._lock:
-                self._joints.append(((t0 + t1) / 2, q))
+                self._joints.append((float(stamp), np.asarray(q, dtype=float)))
             time.sleep(max(0.0, self.joint_period - (time.monotonic() - t0)))
 
     def _latest_joints(self) -> np.ndarray | None:

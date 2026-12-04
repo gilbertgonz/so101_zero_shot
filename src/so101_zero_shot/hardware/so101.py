@@ -216,6 +216,12 @@ class SO101Arm:
         ticks = self.bus.sync_read("Present_Position", ARM_JOINTS)
         return np.array([self.ticks_to_deg(m, ticks[m]) for m in ARM_JOINTS])
 
+    def read_joints_stamped(self) -> tuple[float, np.ndarray]:
+        """(time.monotonic() at the middle of the bus read, joint angles in degrees)."""
+        t0 = time.monotonic()
+        q = self.read_joints()
+        return (t0 + time.monotonic()) / 2, q
+
     def read_gripper(self) -> float:
         return self.ticks_to_gripper(self.bus.read("Present_Position", GRIPPER))
 

@@ -66,6 +66,8 @@ class RobotConfig:
     poses: dict[str, np.ndarray] = field(default_factory=dict)
     workspace: dict[str, tuple[float, float]] = field(default_factory=dict)
     recording: RecordingConfig = field(default_factory=RecordingConfig)
+    edge_host: str | None = None  # arm + camera plugged into an edge computer running scripts/edge_server.py
+    edge_port: int = 7101
 
     def check_in_workspace(self, point_m: np.ndarray) -> None:
         """Raise ValueError if a base-frame point lies outside the configured workspace box."""
@@ -101,11 +103,20 @@ class RobotConfig:
             poses={k: np.asarray(v, dtype=float) for k, v in (raw.get("poses") or {}).items()},
             workspace={ax: (float(raw["workspace"][ax][0]), float(raw["workspace"][ax][1])) for ax in "xyz"},
             recording=RecordingConfig.from_dict(raw.get("recording")),
+            edge_host=(raw.get("edge") or {}).get("host") or None,
+            edge_port=int((raw.get("edge") or {}).get("port", 7101)),
         )
 
-    def make_arm(self):
+    def make_arm(self, local: bool = False):
+        """The arm: on the edge server if `edge.host` is set (unless `local`), else on this computer's USB."""
         from .hardware import SO101Arm
 
+        if self.edge_host and not local:
+            from .edge.client import RemoteArm, edge_link
+
+            return RemoteArm(edge_link(self.edge_host, self.edge_port), self.calibration_file,
+                             self.joint_limits_deg or None, self.max_speed_deg_s,
+                             joint_offsets_deg=self.joint_offsets_deg, gripper_inverted=self.gripper_inverted)
         return SO101Arm(
             self.port,
             self.calibration_file,
@@ -115,9 +126,14 @@ class RobotConfig:
             gripper_inverted=self.gripper_inverted,
         )
 
-    def make_camera(self):
+    def make_camera(self, local: bool = False):
+        """The wrist camera: streamed from the edge server if `edge.host` is set (unless `local`)."""
         from .hardware import WristCamera
 
+        if self.edge_host and not local:
+            from .edge.client import RemoteCamera, edge_link
+
+            return RemoteCamera(edge_link(self.edge_host, self.edge_port))
         return WristCamera(self.camera_device, self.camera_width, self.camera_height, self.camera_fps)
 
     def joint_limits(self) -> dict[str, tuple[float, float]]:

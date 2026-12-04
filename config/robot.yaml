@@ -37,6 +37,13 @@ camera:
   height: 1200
   fps: 20
 
+# The arm and wrist camera are plugged into a Raspberry Pi next to the arm (short cables, nothing trailing to
+# the laptop); the Pi runs scripts/edge_server.py and this computer talks to it over the network. On the Pi the
+# arm/camera paths above are its own devices. host: null = the arm and camera are plugged into this computer.
+edge:
+  host: 10.0.0.240   # the Pi on Wi-Fi (2026-12-03); 192.168.10.50 on the Ethernet cable
+  port: 7101
+
 # Episode recording (src/so101_zero_shot/recording.py): every run on the arm is saved as
 # runs/<run>/episode.parquet (wrist frames + joint state/load/commands by timestamp) + episode.json (task,
 # outcome). 10 Hz at 800x600 JPEG is about 0.5-0.9 MB/s (~60 MB for a 90 s grasp).

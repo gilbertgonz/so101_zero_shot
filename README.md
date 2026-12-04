@@ -77,6 +77,25 @@ table with five objects (red cube, blue cylinder, yellow ball, permanent marker,
 through the calibrated fisheye model, and grasps are physics. The UI gets **Reset scene** / **Shuffle objects**
 buttons. Simulated runs and episodes go to `runs/sim/` (not uploaded); `scripts/episodes.py --sim list`.
 
+### Edge computer (arm and camera on a Raspberry Pi)
+The arm's motor controller and the wrist camera plug into a Raspberry Pi 4 next to the arm, so no cable runs
+from the arm to the laptop. The Pi runs `scripts/edge_server.py` (user service `so101-edge`, starts at boot);
+the laptop reaches it at `edge.host` in `config/robot.yaml` (`host: null` = hardware plugged into the laptop).
+Every script, the agent and the UI use it without changes:
+- Whole motions (`move_to` with its sag correction, `set_gripper`) run on the Pi, so the 50 Hz loop never waits
+  on the network. Frames go over as the camera's own JPEGs (about 250 kB, 20 fps).
+- Frames and joint readings are both stamped on the Pi's clock, so the frames taken while moving get the right
+  joint angles over Wi-Fi too.
+- The laptop sends a heartbeat 4 times a second. If it stops for 2 s (laptop crashed, Wi-Fi lost), the Pi stops
+  the arm, which holds where it is, and refuses further motion until the laptop clears the stop.
+
+Setup (Ubuntu or Raspberry Pi OS): `python3 -m venv .venv`, then `pip install numpy opencv-python-headless
+feetech-servo-sdk pyserial pyyaml` and `pip install --no-deps -e .` in `~/so101_zero_shot`. Add your user to the
+`dialout` and `video` groups and install the service file. After code or config changes,
+`scripts/deploy_edge.sh` copies them to the Pi and restarts the server. Logs on the Pi: `journalctl --user -u so101-edge`.
+The server accepts any connection on the local network: use it on a network you trust. A work VPN that tunnels
+all traffic hides the Pi from the laptop.
+
 ## Recorded episodes
 Runs on the arm (UI or terminal, prompt or click) are recorded from the start confirmation until torque
 is off, into their run folder. The UI's **record** checkbox (next to Ask) turns it off for the next runs;
