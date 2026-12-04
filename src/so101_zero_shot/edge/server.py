@@ -17,6 +17,7 @@ import logging
 import socket
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import cv2
@@ -91,6 +92,7 @@ class EdgeServer:
         self._last_beat: float | None = None
         self.link_lost = False
         self._running = False
+        self.session = uuid.uuid4().hex  # new on every start: tells the laptop its clock sync is stale
 
     # ------------------------------------------------------------------ serving
     def serve(self, host: str, port: int) -> None:
@@ -159,7 +161,7 @@ class EdgeServer:
     def dispatch(self, method: str, kw: dict) -> tuple[object, bytes | None]:
         if method == "ping":
             self._last_beat = time.monotonic()
-            return {"t": time.monotonic(), "link_lost": self.link_lost}, None
+            return {"t": time.monotonic(), "link_lost": self.link_lost, "session": self.session}, None
         group, _, name = method.partition(".")
         if group == "camera":
             return self._camera_call(name, kw)

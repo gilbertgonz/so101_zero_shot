@@ -33,6 +33,7 @@ HEARTBEAT_PERIOD_S = 0.25
 CALL_TIMEOUT_S = 10.0
 MOTION_TIMEOUT_S = 120.0
 CONNECT_TIMEOUT_S = 5.0
+REOPEN_AFTER_S = 3.0  # camera: no frames this long, ask the server to open it again
 _CLOCK_SAMPLES = 40
 
 
@@ -60,6 +61,7 @@ class EdgeLink:
         self._beat: threading.Thread | None = None
         self._users = 0
         self._users_lock = threading.Lock()
+        self.session: str | None = None  # the server's id; changes when it restarts (Pi rebooted)
 
     # ------------------------------------------------------------------ connections
     def _sock(self) -> socket.socket:
@@ -110,6 +112,11 @@ class EdgeLink:
         res, _ = self.call("ping", timeout_s=2.0)
         t1 = time.monotonic()
         with self._clock_lock:
+            if res.get("session") != self.session:
+                if self.session is not None:
+                    logger.warning("the edge server restarted; re-syncing the clock")
+                self.session = res.get("session")
+                self._clock.clear()  # its clock restarted too: old offsets are wrong
             self._clock.append((t1 - t0, (t0 + t1) / 2 - float(res["t"])))
         return res
 
@@ -331,12 +338,22 @@ class RemoteCamera:
             raise CameraError("connected, but no frames arrived from the edge server")
 
     def _loop(self) -> None:
-        last_edge_t = None
+        last_edge_t, failing_since = None, None
         while self._running:
             try:
                 res, jpeg = self.link.call("camera.read", timeout_s=5.0, newer_than=last_edge_t, wait_s=1.0)
             except (CameraError, EdgeLinkError) as e:
                 logger.debug("edge frame fetch failed: %s", e)
+                failing_since = failing_since or time.monotonic()
+                if time.monotonic() - failing_since > REOPEN_AFTER_S:
+                    # No frames for a while: the server may have restarted (camera closed, clock reset).
+                    # Opening the camera again is a no-op if it is already open on the server.
+                    try:
+                        self.link.call("camera.connect", timeout_s=30.0, warmup_s=1.0)
+                        logger.info("edge camera re-opened")
+                    except Exception as e2:  # noqa: BLE001 - try again later
+                        logger.debug("edge camera re-open failed: %s", e2)
+                    last_edge_t, failing_since = None, None
                 time.sleep(0.05)
                 continue
             except Exception as e:  # noqa: BLE001 - keep the stream alive whatever happens
@@ -345,6 +362,7 @@ class RemoteCamera:
                 continue
             if jpeg is None:
                 continue
+            failing_since = None
             last_edge_t = float(res["t"])
             try:
                 stamp = self.link.to_local(last_edge_t)

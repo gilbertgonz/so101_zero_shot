@@ -33,6 +33,8 @@ from ..grasping.runner import STEPS, STEPS_CLICK, GraspRunner
 logger = logging.getLogger(__name__)
 STATIC = Path(__file__).parent / "static"
 FRAME_PERIOD_S = 1 / 15
+HW_RETRY_S = 2.0  # between attempts to connect the arm / camera (e.g. while the edge Pi boots)
+ARM_LOST_AFTER_S = 3.0  # arm reads failing this long (and no task running): drop it and reconnect
 
 
 # ---------------------------------------------------------------------------------------------- state
@@ -321,24 +323,57 @@ class Backend:
             th.join(timeout=2.0)
 
     def _connect_hardware(self) -> None:
+        """Keep trying to connect the camera and the arm until both are up, and again whenever the arm is
+        dropped (see _monitor_arm), e.g. the edge Pi still booting or rebooted while the UI runs."""
         if self.sim:
             self._start_sim()
             return
+        while self._running:
+            if self.camera is None:
+                self._try_connect_camera()
+            if self.arm is None:
+                self._try_connect_arm()
+            time.sleep(HW_RETRY_S)
+
+    def _try_connect_camera(self) -> None:
+        cam = None
         try:
             cam = self.cfg.make_camera()
             cam.connect()
             cam.set_exposure(None)
             self.camera = cam
             self.hub.mutate(lambda s: s.status.update(camera="ok"))
-        except Exception as e:  # noqa: BLE001
-            self.hub.mutate(lambda s: s.status.update(camera=f"error: {e}"))
+            self.hub.log("camera connected")
+        except Exception as e:  # noqa: BLE001 - shown on the chip; retried
+            msg = f"connecting (last try: {e})"
+            self.hub.mutate(lambda s: s.status.update(camera=msg))
+            if cam is not None:
+                try:
+                    cam.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _try_connect_arm(self) -> None:
         try:
             arm = self.cfg.make_arm()
             arm.connect(enable_torque=False)
             self.arm = arm
             self.hub.mutate(lambda s: s.status.update(arm="ok"))
-        except Exception as e:  # noqa: BLE001
-            self.hub.mutate(lambda s: s.status.update(arm=f"error: {e}"))
+            self.hub.log("arm connected (torque off)")
+        except Exception as e:  # noqa: BLE001 - shown on the chip; retried
+            msg = f"connecting (last try: {e})"
+            self.hub.mutate(lambda s: s.status.update(arm=msg))
+
+    def _drop_arm(self, reason: str) -> None:
+        """Forget an arm that stopped answering; _connect_hardware connects a new one."""
+        arm, self.arm = self.arm, None
+        self.hub.log(f"arm lost ({reason}); reconnecting")
+        self.hub.mutate(lambda s: s.status.update(arm=f"connecting (lost: {reason})"))
+        if arm is not None:
+            try:
+                arm.disconnect(disable_torque=False)
+            except Exception:  # noqa: BLE001 - it is already unreachable
+                pass
 
     def _start_sim(self) -> None:
         try:
@@ -381,22 +416,28 @@ class Backend:
             self.hub.mutate(lambda s: s.status.update(models=f"error: {e}"))
 
     def _monitor_arm(self) -> None:
-        last_err = ""
+        last_err, failing_since = "", None
         while self._running:
             time.sleep(0.1)
             arm = self.arm
             if arm is None:
+                failing_since = None
                 continue
             try:
                 q = arm.read_joints()
                 g = arm.read_gripper()
                 torque = bool(arm.bus.read("Torque_Enable", "shoulder_pan"))
                 self.hub.update(joints_deg=[round(float(v), 1) for v in q], gripper_pct=round(g, 1), torque=torque)
-                last_err = ""
+                last_err, failing_since = "", None
             except Exception as e:  # noqa: BLE001 - shown in the UI; keep polling
                 if str(e) != last_err:
                     self.hub.log(f"arm read failed: {e}")
                     last_err = str(e)
+                failing_since = failing_since or time.monotonic()
+                # Unplugged, or the edge Pi rebooted: reconnect, but never under a running task.
+                if time.monotonic() - failing_since > ARM_LOST_AFTER_S and not self.hub.state.busy:
+                    self._drop_arm(str(e))
+                    last_err, failing_since = "", None
 
     def _render_robot(self) -> None:
         from ..viz import LiveRenderer
