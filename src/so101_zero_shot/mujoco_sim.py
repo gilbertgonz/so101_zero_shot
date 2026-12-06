@@ -681,6 +681,13 @@ class MujocoBus:
             self.world.set_torque(False)
 
 
+# The real gripper squeezes past contact by GRIP_SQUEEZE_PCT (1.5 %, ~10 % of the servo's torque). The sim's
+# gripper actuator loads about as much per % (kp 998 N/m over a 3.35 N force range), but 10 % of 3.35 N is ~0.3 N,
+# far weaker than the real servo, and held objects slide out of the fingers on the way. This squeeze gives the
+# sim a grip that holds (about half its force range) without saturating the actuator.
+SIM_GRIP_SQUEEZE_PCT = 7.0
+
+
 def make_mujoco_arm(cfg: RobotConfig, world: SimWorld) -> SO101Arm:
     """The real SO101Arm (limits, interpolation, stopping, sag compensation) on the simulated bus."""
     arm = SO101Arm("/dev/null", cfg.calibration_file, cfg.joint_limits_deg or None, cfg.max_speed_deg_s,
@@ -688,6 +695,7 @@ def make_mujoco_arm(cfg: RobotConfig, world: SimWorld) -> SO101Arm:
     arm.calibration = load_calibration(cfg.calibration_file)
     arm.joint_limits = {**joint_limits_from_calibration(arm.calibration, arm.joint_offsets), **cfg.joint_limits_deg}
     arm.bus = MujocoBus(world, arm)
+    arm.grip_squeeze_pct = SIM_GRIP_SQUEEZE_PCT
     arm.connect = lambda enable_torque=True: None  # type: ignore[method-assign]
     return arm
 

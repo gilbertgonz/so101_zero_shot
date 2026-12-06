@@ -5,7 +5,7 @@
   2. plan: the model writes a short numbered plan, or "CANNOT: why" (the run ends, nothing moves)
   3. the person approves the plan once
   4. loop: the model sees the request, the plan, the latest marked camera view and every tool result so
-     far, and calls one tool (one JSON function call). Grasps ask for approval.
+     far, and calls one tool (one JSON function call). Grasps and moves toward a hand ask for approval.
      After every action (pick_up, place_at, move_gripper, done or failed) the robot looks at the table
      again (the same centre view, about 12 s): the scene list is updated from what it sees
      (what that view had in sight but did not find is dropped), and the model gets the new view with the
@@ -43,13 +43,14 @@ logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """You control a small robot arm (SO-101, 5 joints) with a two-finger gripper and one camera on its wrist. It stands on a table.
 Positions are in cm in the robot's base frame: x = forward (away from the robot), y = to the robot's left, z = up; the table is z = 0. Left and right mean as seen in the camera image, which is also the robot's left and right.
-Objects in the scene list have numbers: [3] is object 3. The camera image shows each number on its object. Sizes and heights are rough (they can be off by about 3 cm); colors and names come from the camera.
+Objects in the scene list have numbers: [3] is object 3, [H1] is a person's hand. The camera image shows each number on its object. Sizes and heights are rough (they can be off by about 3 cm); colors and names come from the camera.
 The robot can look, pick up one object at a time from above, put it down on the table or on top of something, and move its gripper along any path of 3D points, opening or closing it at the end. It reaches about x 10 to 32 cm, y -20 to 20 cm, z 1 to 25 cm, and cannot carry two things at once.
 Rules:
 - Call exactly one tool in each reply. Before the call, write one short sentence saying why.
 - Use the most applicable tool for each step. When no tool does what a step needs, use move_gripper: with the right points it can make almost any motion.
 - pick_up and place_at aim by themselves; do not move the gripper first to line them up.
 - Use the numbers from the latest scene list. If what you need is not in the list, use look_around or look_at first.
+- Hands are not searched for unless you call find_hands. If the request involves a person's hand, call find_hands before deciding it cannot be done.
 - Distances, sides and sizes are already worked out in the scene list (closest first, CLOSEST, FURTHEST, TALLEST); use them instead of guessing from the image.
 - After a failure, think about the reason and try something different; try the same thing at most twice.
 - The first scene list comes from one view straight ahead. If the request names an object that is not in it, call look_around (left, centre and right) before deciding. If it is still not in the scene list after look_around, it is not on the table: call finish with success false and say so. Never use a different object instead.
@@ -66,7 +67,7 @@ Write a short numbered plan (at most 6 steps), one tool per step with its argume
 1. pick_up(id="2")
 2. place_at(x_cm=20, y_cm=5)
 3. finish(success=true, message="Done.")
-If what the request needs is not in the scene list, start with look_around or look_at. If the request cannot be done by this robot at all, answer only: CANNOT: <reason in one sentence>"""
+If what the request needs is not in the scene list, start with look_around or look_at. The scene list has no hands yet: if the request involves a person's hand (a high five, handing something over, pointing at a hand), start with find_hands. If the request cannot be done by this robot at all, answer only: CANNOT: <reason in one sentence>"""
 
 GO_PROMPT = ("The person approved the plan. Carry it out now: in each reply write one short sentence, then exactly "
              "one tool call {call_hint}.")
@@ -94,6 +95,7 @@ class AgentConfig:
     max_time_s: float = 600.0
     approve_plan: bool = True
     approve_grasp: bool = True
+    approve_hand: bool = True
     plan_tokens: int = 320
     step_tokens: int = 320
     look_first: bool = True
@@ -171,7 +173,7 @@ class Agent:
         s = Session(r.cfg, self.rep, out, log, r.environment, r.speed, r.cam_model)
         sk = r.skills(arm, camera, out, log)
         scene = self.scene = Scene(r.locator, r.cfg.check_in_workspace)
-        tb = Toolbox(r, scene, s, sk, approve_grasp=self.cfg.approve_grasp)
+        tb = Toolbox(r, scene, s, sk, approve_hand=self.cfg.approve_hand, approve_grasp=self.cfg.approve_grasp)
         if not self.rep.confirm("start", f'Agent: "{request}"? It will look around, propose a plan and ask before '
                                          "moving toward anything."):
             log["result"] = "declined"

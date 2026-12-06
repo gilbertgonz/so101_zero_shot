@@ -133,6 +133,7 @@ class SO101Arm:
         self.calibration: dict[str, MotorCalibration] = {}
         self.joint_offsets = {m: float((joint_offsets_deg or {}).get(m, 0.0)) for m in ARM_JOINTS}
         self.gripper_inverted = gripper_inverted
+        self.grip_squeeze_pct = GRIP_SQUEEZE_PCT  # the simulated arm uses its own (mujoco_sim.SIM_GRIP_SQUEEZE_PCT)
         self.stop_event = threading.Event()
         self.estopped = False  # set by emergency_torque_off(); cleared by clear_stop()
         # Last goal sent per motor (5 joints in deg, gripper in %), NaN until commanded; for recording.
@@ -408,11 +409,11 @@ class SO101Arm:
             self._note_command(goal)
             time.sleep(1.0 / self.control_hz)
         pos = self._wait_gripper_still()
-        if pos > pct + GRIP_SQUEEZE_PCT:
+        if pos > pct + self.grip_squeeze_pct:
             # Stopped on an object. The squeeze grows with (position - goal), so a goal far past the object
             # (a thick object, goal = closed) trips the servo's overload protection (2026-12-03, a plug at
             # 4 %: load 20-29 %, Overload_Torque 25 %) and drops it. Hold just past where the jaws stopped.
-            goal = {GRIPPER: self.gripper_to_ticks(pos - GRIP_SQUEEZE_PCT)}
+            goal = {GRIPPER: self.gripper_to_ticks(pos - self.grip_squeeze_pct)}
             self.bus.sync_write("Goal_Position", goal)
             self._note_command(goal)
             pos = self._wait_gripper_still()

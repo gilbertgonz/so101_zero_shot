@@ -8,6 +8,7 @@ propagate to the session, which ends the run and returns the arm to rest.
 
 from __future__ import annotations
 
+import inspect
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,6 +32,7 @@ LOOK_TILT_DEG = 12.0
 MAX_LOOK_AROUNDS = 2  # the model's own three-view looks; more finds nothing new in a still scene
 MAX_WAYPOINTS = 12
 PATH_SHORT_M = 0.015  # ending further than this from the last point = blocked on the way
+HAND_NEAR_M = 0.12  # a gripper path this close to a seen hand asks the person first
 PLACE_EDGE_M = 0.02  # place_at(on=...) keeps the held object's centre this far inside the base's edge
 RESTING_RISE_M = 0.01  # something on top of a base sticks up at least this far above it (else it is part of it, e.g. a lid)
 GRASP_TRIES = 2  # pick_up tries this often before reporting a miss
@@ -42,14 +44,15 @@ def _fn(name: str, description: str, props: dict | None = None, required: list[s
         "parameters": {"type": "object", "properties": props or {}, "required": required or []}}}
 
 
-ID = {"type": "string", "description": 'object number from the scene list, e.g. "3"'}
+ID = {"type": "string", "description": 'object number from the scene list, e.g. "3", or a hand, e.g. "H1"'}
 TOOL_SPECS = [
     _fn("look_around", "Scan the table from three camera angles (left, centre, right) and refresh the numbered "
         "scene list. Use it when something you need is not in the list or things may have moved. what: a thing "
         "the list is missing, to also search for by name (e.g. \"bowl\").",
         {"what": {"type": "string"}}),
-    _fn("look_at", "Move the camera close to one object and measure it again (more accurate position, "
+    _fn("look_at", "Move the camera close to one object or hand and measure it again (more accurate position, "
         "size and name).", {"id": ID}, ["id"]),
+    _fn("find_hands", "Look for human hands in front of the robot (from the scan pose). Only for requests that involve a person's hand (e.g. a high five, handing something to someone); other looks do not search for hands until this is called."),
     _fn("pick_up", "Grasp an object from above and lift it; the robot keeps holding it. One object at a time.",
         {"id": ID}, ["id"]),
     _fn("place_at", "Put the held object down: on top of another object (on = its number), or at a point (x_cm, "
@@ -107,10 +110,13 @@ class _Prefixed:
 
 class Toolbox:
     def __init__(self, runner: GraspRunner, scene: Scene, session: Session, skills: Skills,
-                 approve_grasp: bool = True):
+                 approve_hand: bool = True, approve_grasp: bool = True):
         self.runner, self.scene, self.s, self.sk = runner, scene, session, skills
-        self.approve_grasp = approve_grasp
+        self.approve_hand, self.approve_grasp = approve_hand, approve_grasp
         self.picked_id: str | None = None  # scene id of the held object
+        # Hands are only searched for once the model asks (find_hands): an extra VLM pass on every look that
+        # most tasks do not need. After that, every look keeps them up to date (people move).
+        self.track_hands = False
         self._views = 0
         self.look_arounds = 0
 
@@ -125,9 +131,11 @@ class Toolbox:
         rep = self.s.rep
         sub = self.s.rep = _Prefixed(rep, step_id)
         try:
+            try:
+                inspect.signature(fn).bind(**(args or {}))
+            except TypeError as e:  # the model's arguments do not fit the tool (a TypeError inside is a bug)
+                return ToolResult(False, f"bad arguments for {name or fn.__name__}: {e}")
             return fn(**(args or {}))
-        except TypeError as e:  # wrong / missing arguments
-            return ToolResult(False, f"bad arguments for {name}: {e}")
         except (KeyError, SkillFailed, PerceptionError) as e:
             for sid in sub.open:  # the part that was running when it failed
                 rep.step(sid, "failed", str(e).strip('"')[:200])
@@ -152,12 +160,13 @@ class Toolbox:
         return f"\nHolding {self.picked_id}: its bottom hangs about {h.hang_m * 100:.0f} cm below the fingertips."
 
     # ------------------------------------------------------------------ perception
-    def _look(self, q_cmd: np.ndarray | None, tag: str, also: str | None = None):
+    def _look(self, q_cmd: np.ndarray | None, tag: str, hands: bool | None = None, also: str | None = None):
         self._views += 1
         self.s.begin("look", q_cmd)
         img, q, views = self.sk.look(q_cmd, f"{tag}{self._views}")
         self.sk.save_photo(img, f"{tag}{self._views}")
-        view = self.scene.observe(img, q, self.sk.gripper_pct, views=views, also=also)
+        hands = self.track_hands if hands is None else hands
+        view = self.scene.observe(img, q, self.sk.gripper_pct, hands=hands, views=views, also=also)
         path = self.s.out / f"{tag}{self._views}_marks.jpg"
         cv2.imwrite(str(path), view.marked_bgr)
         self.s.log.setdefault("views", []).append({"tag": f"{tag}{self._views}", "joints_deg": q,
@@ -182,7 +191,7 @@ class Toolbox:
         should have seen but did not is dropped. About a third of a look around; not counted against the
         model's look_around budget."""
         dropped = self.check_grip()
-        res = self._run(self._look_around, {"sides": LOOK_AROUND[:1]}, step_id)
+        res = self._run(self._look_around, {"sides": LOOK_AROUND[:1]}, step_id, "check_scene")
         if dropped:
             res.text = dropped + "\n" + res.text
         self.s.log.setdefault("checks", []).append({"step": step_id, "text": res.text})
@@ -221,9 +230,18 @@ class Toolbox:
                 f"Looked where {o.name} was but did not see it there; it may have moved.") + "\n" + self._scene_text()
         return ToolResult(found, text, path)
 
+    def t_find_hands(self) -> ToolResult:
+        self.track_hands = True
+        view, path = self._look(self.sk.scan, "hands", hands=True)
+        hands = [o for o in view.objects if o.kind == "hand"]
+        text = (f"Found {len(hands)} hand(s): " + "; ".join(h.describe() for h in hands)) if hands else "No hands seen."
+        return ToolResult(bool(hands), text + "\n" + self._scene_text(), path)
+
     # ------------------------------------------------------------------ manipulation
     def t_pick_up(self, id) -> ToolResult:
         o = self._obj(id)
+        if o.kind == "hand":
+            return ToolResult(False, "that is a person's hand, not an object")
         if self.sk.held is not None:
             return ToolResult(False, f"already holding {self.picked_id}; put it down first")
         if o.reachable is False:
@@ -285,6 +303,8 @@ class Toolbox:
         held_r = 0.5 * max(h.length_m, h.width_m, 0.03) if h is not None else 0.025
         if on not in (None, "", "none", "table"):
             base = self._obj(on)
+            if base.kind == "hand":
+                return ToolResult(False, "that is a person's hand; objects can only be set down on objects")
             if base.held or base.name == self.picked_id:
                 return ToolResult(False, f"on is the object to set the held one down on, but {base.name} is the "
                                          "held object itself. To set it on the table, give x_cm and y_cm instead.")
@@ -321,7 +341,7 @@ class Toolbox:
             q = self.sk.plan_relook(o.est, self.sk.arm.read_joints())
         except SkillFailed:
             return o
-        self._look(q, "placelook")
+        self._look(q, "placelook", hands=False)
         try:
             return self.scene.get(o.name)
         except KeyError:
@@ -344,6 +364,7 @@ class Toolbox:
         under = self.scene._below(base)  # what base stands on cannot be on top of it
         resting = [o for o in self.scene.objects.values()
                    if o.name not in (base.name, self.picked_id) and o.name not in under and not o.held
+                   and o.kind != "hand"
                    and np.linalg.norm(o.center_m[:2] - c) < r  # its middle is over base and it is not under it
                    and o.top_z_m > base.top_z_m + RESTING_RISE_M]
         # Each resting object's measured outline, moved to where it is now (it may have been placed there).
@@ -370,7 +391,7 @@ class Toolbox:
         top, what, ignore = 0.0, "", []
         for o in self.scene.objects.values():
             r = 0.5 * max(o.length_m, o.width_m, 0.02)
-            if o.name == self.picked_id or o.held:
+            if o.name == self.picked_id or o.held or o.kind == "hand":
                 ignore.append((o.center_m[:2], r + 0.01))  # where the held one stood, for the map below
                 continue
             if np.linalg.norm(o.center_m[:2] - xy) < r + 0.5 * held_r and o.top_z_m > top:
@@ -381,6 +402,15 @@ class Toolbox:
             if clear is False:
                 top, what = high, "something the camera saw there"
         return top, what
+
+    def _check_hands(self, pts: list[np.ndarray]) -> None:
+        """Ask the person before a path passes close to one of their hands."""
+        for hand in self.scene.hands.values():
+            d = min(float(np.linalg.norm(p - hand.center_m)) for p in pts)
+            if d < HAND_NEAR_M and self.approve_hand and not self.s.rep.confirm(
+                    "hand", f"Move the gripper to within {d * 100:.0f} cm of the hand {hand.name}?",
+                    [self.scene_image()] if self.scene_image() else None):
+                raise SkillFailed("the person declined the move toward their hand")
 
     def scene_image(self) -> Path | None:
         imgs = sorted(self.s.out.glob("*_marks.jpg"), key=lambda p: p.stat().st_mtime)
@@ -406,6 +436,7 @@ class Toolbox:
                 return ToolResult(False, f"waypoint {i} must be three numbers [x, y, z] in cm")
             pts.append(p)
         gripper = None if gripper in (None, "", "none") else str(gripper).lower()
+        self._check_hands(pts)
         held = self.picked_id
         self.s.begin("move")
         self.sk.move_path(pts, gripper)
